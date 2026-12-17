@@ -1,0 +1,263 @@
+"""Broker-agnostic base strategy interface and technical indicator helpers."""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import math
+from abc import ABC, abstractmethod
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+
+from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
+from trading_algorithms.risk_rules import EXCHANGE_ALIAS_TO_PRICE
+
+STATIC_EXCHANGE_MAP: dict[str, str] = {
+    "SPY": "AX",
+    "SCHD": "AX",
+    "SGOV": "AX",
+    "GLD": "AX",
+    "BIL": "AX",
+    "IWM": "AX",
+    "DIA": "AX",
+    "XLK": "AX",
+    "XLF": "AX",
+    "XLE": "AX",
+    "XLI": "AX",
+    "XLV": "AX",
+    "XLY": "AX",
+    "XLC": "AX",
+    "SMH": "OQ",
+    "SOXX": "OQ",
+    "SHY": "OQ",
+    "IEF": "OQ",
+    "TLT": "OQ",
+    "QQQ": "OQ",
+    "AAPL": "OQ",
+    "MSFT": "OQ",
+    "NVDA": "OQ",
+    "AMZN": "OQ",
+    "META": "OQ",
+    "GOOGL": "OQ",
+    "GOOG": "OQ",
+    "AVGO": "OQ",
+    "COST": "OQ",
+    "TSLA": "OQ",
+    "AMD": "OQ",
+    "NFLX": "OQ",
+    "MU": "OQ",
+    "PLTR": "OQ",
+    "CRWD": "OQ",
+    "PANW": "OQ",
+    "ORCL": "NY",
+    "JPM": "NY",
+    "GS": "NY",
+    "GE": "NY",
+    "CAT": "NY",
+    "LLY": "NY",
+    "XOM": "NY",
+    "ICE": "NY",
+    "BR": "NY",
+    "CMCSA": "OQ",
+    "PDD": "OQ",
+}
+
+
+def round_us_tick(price: float) -> float:
+    """Round US price to $0.01 when >= $1.00, or $0.0001 when < $1.00."""
+    p = float(price)
+    if p <= 0 or not math.isfinite(p):
+        return 0.0
+    step = Decimal("0.01") if p >= 1.0 else Decimal("0.0001")
+    return float(Decimal(str(p)).quantize(step, rounding=ROUND_HALF_UP))
+
+
+def deep_merge_params(base: dict[str, Any], overrides: dict[str, Any] | None) -> dict[str, Any]:
+    """Deep-merge strategy parameter overrides onto defaults without mutating inputs."""
+    merged = copy.deepcopy(base)
+    if not overrides:
+        return merged
+    for key, val in overrides.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge_params(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def bars_up_to(bars: list[OHLCVBar] | None, as_of: str) -> list[OHLCVBar]:
+    """Filter bars to date <= as_of (YYYY-MM-DD) and ensure ascending chronological order."""
+    if not bars:
+        return []
+    cutoff = as_of[:10]
+    filtered = [b for b in bars if b.date[:10] <= cutoff and b.close > 0]
+    if len(filtered) >= 2:
+        for i in range(1, len(filtered)):
+            if filtered[i].date < filtered[i - 1].date:
+                filtered.sort(key=lambda b: b.date)
+                break
+    return filtered
+
+
+def calc_sma(bars: list[OHLCVBar], period: int) -> float | None:
+    """Compute simple moving average of close prices over the trailing `period` bars."""
+    if period <= 0 or len(bars) < period:
+        return None
+    window = bars[-period:]
+    return sum(b.close for b in window) / float(period)
+
+
+def calc_atr(bars: list[OHLCVBar], period: int = 14) -> float | None:
+    """Compute Average True Range over `period` bars."""
+    if period <= 0 or len(bars) < period + 1:
+        return None
+    trs: list[float] = []
+    start_idx = max(1, len(bars) - period)
+    for i in range(start_idx, len(bars)):
+        cur = bars[i]
+        prev = bars[i - 1]
+        high = cur.high if cur.high > 0 else cur.close
+        low = cur.low if cur.low > 0 else cur.close
+        prev_close = prev.close
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        trs.append(max(0.0, tr))
+    if not trs:
+        return None
+    return sum(trs) / float(len(trs))
+
+
+def calc_highest_high(bars: list[OHLCVBar], lookback: int) -> float | None:
+    """Return highest high (falling back to close) over the trailing `lookback` bars."""
+    if lookback <= 0 or len(bars) < lookback:
+        return None
+    window = bars[-lookback:]
+    return max((b.high if b.high > 0 else b.close) for b in window)
+
+
+def calc_return_pct(bars: list[OHLCVBar], lookback: int) -> float | None:
+    """Compute trailing percentage return across `lookback` bar steps."""
+    if lookback <= 0 or len(bars) <= lookback:
+        return None
+    base_close = bars[-1 - lookback].close
+    cur_close = bars[-1].close
+    if base_close <= 0:
+        return None
+    return ((cur_close / base_close) - 1.0) * 100.0
+
+
+def count_trading_days_since(bars: list[OHLCVBar], entry_date: str | None, as_of: str) -> int:
+    """Count trading bars strictly after entry_date up to as_of (with weekday fallback)."""
+    if not entry_date:
+        return 0
+    ed = entry_date[:10]
+    ad = as_of[:10]
+    if ad <= ed:
+        return 0
+    if bars and bars[0].date[:10] <= ed:
+        return sum(1 for b in bars if ed < b.date[:10] <= ad)
+    try:
+        d1 = dt.date.fromisoformat(ed)
+        d2 = dt.date.fromisoformat(ad)
+    except ValueError:
+        return 0
+    days = 0
+    cur = d1 + dt.timedelta(days=1)
+    while cur <= d2:
+        if cur.weekday() < 5:
+            days += 1
+        cur += dt.timedelta(days=1)
+    return days
+
+
+class BaseStrategy(ABC):
+    """Abstract base class for US equity trading strategies."""
+
+    strategy_id: str = "base"
+    display_name: str = "Base Strategy"
+    description: str = ""
+    default_params: dict[str, Any] = {}
+
+    def __init__(self, params: dict[str, Any] | None = None) -> None:
+        self.params: dict[str, Any] = self.merge_params(params)
+
+    @classmethod
+    def merge_params(cls, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        return deep_merge_params(cls.default_params, overrides)
+
+    @staticmethod
+    def resolve_exchange(
+        symbol: str,
+        context: MarketContext | None = None,
+        default: str = "OQ",
+    ) -> str:
+        sym = symbol.strip().upper()
+        if context and context.exchange_map:
+            raw = context.exchange_map.get(sym)
+            if raw:
+                norm = EXCHANGE_ALIAS_TO_PRICE.get(raw.strip().upper(), raw.strip().upper())
+                if norm in ("OQ", "NY", "AX"):
+                    return norm
+
+        if sym in STATIC_EXCHANGE_MAP:
+            return STATIC_EXCHANGE_MAP[sym]
+
+        try:
+            from engine.market_data import resolve_exchange as _md_resolve_exchange
+
+            resolved = _md_resolve_exchange(sym, default=default)
+            norm = EXCHANGE_ALIAS_TO_PRICE.get(str(resolved).strip().upper(), str(resolved).strip().upper())
+            if norm in ("OQ", "NY", "AX"):
+                return norm
+        except Exception:
+            pass
+
+        return default
+
+    def build_intent(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: float,
+        price: float,
+        context: MarketContext | None = None,
+        order_type: str = "01",
+        target_weight: float | None = None,
+        drift_pct: float | None = None,
+        rationale_summary: str = "",
+        indicators: dict[str, Any] | None = None,
+        feeds_used: list[str] | None = None,
+        confidence: float = 0.0,
+    ) -> OrderIntent:
+        sym = symbol.strip().upper()
+        side_norm = side.strip().lower()
+        rounded_price = round_us_tick(price) if price > 0 else None
+        clean_feeds = list(dict.fromkeys(str(f) for f in (feeds_used or []) if f))
+        clean_indicators = dict(indicators or {})
+        summary = rationale_summary.strip() or f"{self.strategy_id} {side_norm} {sym}"
+
+        return OrderIntent(
+            strategy_id=self.strategy_id,
+            symbol=sym,
+            exchange=self.resolve_exchange(sym, context=context),
+            side=side_norm,
+            qty=float(qty),
+            order_type=order_type,
+            limit_price=rounded_price,
+            target_weight=round(float(target_weight), 6) if target_weight is not None else None,
+            drift_pct=round(float(drift_pct), 4) if drift_pct is not None else None,
+            rationale_summary=summary,
+            indicators=clean_indicators,
+            feeds_used=clean_feeds,
+            confidence=round(max(0.0, min(1.0, float(confidence))), 4),
+        )
+
+    @abstractmethod
+    def generate_signals(
+        self,
+        as_of: str,
+        market_data: dict[str, list[OHLCVBar]],
+        portfolio: PortfolioState,
+        context: MarketContext | None = None,
+    ) -> list[OrderIntent]:
+        """Generate ordered OrderIntents (sells before buys) as of trading date `as_of`."""
