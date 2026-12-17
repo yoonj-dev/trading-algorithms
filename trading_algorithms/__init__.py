@@ -1,5 +1,15 @@
-"""Public trading-algorithms package (v3 — Risk-Aware Market Reactive)."""
+"""Public trading-algorithms package (v3.1 — Risk-Aware Market Reactive)."""
 
+from trading_algorithms.config_schema import (
+    ALL_FIELD_SPECS,
+    POLICY_FIELD_SPECS,
+    SAFETY_GUARD_SPECS,
+    SCHEMA_VERSION,
+    ConfigFieldSpec,
+    ValidationResult,
+    export_config_schema,
+    validate_strategy_config,
+)
 from trading_algorithms.data_quality import (
     has_sufficient_live_coverage,
     is_feed_fresh,
@@ -15,9 +25,21 @@ from trading_algorithms.models import (
     MarketContext,
     OHLCVBar,
     OrderIntent,
+    PendingOrder,
     PortfolioState,
     Position,
     RiskDecision,
+)
+from trading_algorithms.event_backtest import (
+    EventBacktestConfig,
+    IntradayBar,
+    run_event_intraday_backtest,
+)
+from trading_algorithms.portfolio_risk import (
+    PortfolioCoordinator,
+    PortfolioRiskSnapshot,
+    StrategySlot,
+    compute_portfolio_risk_snapshot,
 )
 from trading_algorithms.regime import (
     BENCHMARK_ETFS,

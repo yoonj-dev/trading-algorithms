@@ -36,6 +36,7 @@ from trading_algorithms.data_quality import (
     validate_live_quote,
 )
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
+from trading_algorithms.portfolio_risk import compute_portfolio_risk_snapshot
 from trading_algorithms.regime import (
     BENCHMARK_ETFS,
     SECTOR_ETFS,
@@ -138,7 +139,12 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         "risk_per_trade_pct": 0.75,
         "max_single_position_pct": 0.18,
         "max_sector_exposure_pct": 0.35,
+        "max_sub_industry_exposure_pct": 0.25,
         "max_gross_exposure_pct": 0.95,
+        "max_portfolio_open_risk_pct": 4.0,
+        "est_roundtrip_cost_bps": 22.0,
+        "leveraged_roundtrip_cost_bps": 30.0,
+        "enabled": True,
         # Dedicated Leveraged Intraday Sleeve (opt-in; 10-15% total equity cap, RISK_ON_TREND only, same-day only)
         "enable_leveraged_intraday_sleeve": False,
         "leveraged_etfs": list(LEVERAGED_INTRADAY_ETFS.keys()),
@@ -196,11 +202,18 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     scores[sym] = max(scores.get(sym, 0.0), sc)
         return scores
 
-    def _is_owned_by_strategy(self, owner_strategy_id: str | None) -> bool:
-        if not bool(self.params.get("enforce_position_ownership", True)):
+    def _is_owned_by_strategy(
+        self,
+        owner_strategy_id: str | None,
+        *,
+        is_live_or_paper: bool = False,
+    ) -> bool:
+        if not bool(self.params.get("enforce_position_ownership", True)) and not is_live_or_paper:
             return True
         owner = str(owner_strategy_id or "").strip()
         if not owner:
+            if is_live_or_paper:
+                return False
             return not bool(self.params.get("strict_position_ownership", False))
         return owner == self.strategy_id
 
@@ -257,12 +270,14 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         strict_live = bool(params.get("strict_live_quotes", True))
         max_quote_age = float(params.get("max_quote_age_seconds", 180.0))
         max_spread_bps = float(params.get("max_spread_bps", 35.0))
-        use_unsettled_sell = bool(params.get("use_unsettled_sell_proceeds", False))
-
-        has_any_live_quotes = bool(
-            context is not None and (context.live_quotes or context.live_quote_details)
+        is_live_or_paper = bool(
+            context is not None and str(context.execution_mode or "backtest").strip().lower() in ("live", "paper")
         )
-        effective_strict_live = strict_live and has_any_live_quotes
+        # P0: Never recycle unexecuted sell proceeds in live/paper mode; never bypass strict_live_quotes
+        use_unsettled_sell = False if is_live_or_paper else bool(params.get("use_unsettled_sell_proceeds", False))
+        effective_strict_live = True if is_live_or_paper else (
+            strict_live and bool(context is not None and (context.live_quotes or context.live_quote_details))
+        )
 
         regime = evaluate_market_regime(
             as_of,
@@ -275,17 +290,20 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         )
         if context is not None:
             context.market_regime = regime.to_dict()
-            context.regime_history.append({"regime": regime.regime, "raw_regime": regime.raw_regime})
+            context.regime_history.append(
+                {
+                    "regime": regime.regime,
+                    "raw_regime": regime.raw_regime,
+                    "as_of": context.fetched_at,
+                }
+            )
 
         buffer_rate = 0.0020
         min_order_usd = float(params.get("min_order_usd", 25.0))
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
-        projected_bp = max(
-            0.0,
-            float(portfolio.buying_power_usd) - float(portfolio.reserved_buying_power_usd),
-        )
+        projected_bp = portfolio.effective_available_buying_power_usd()
 
         take_profit_pct = float(params.get("take_profit_pct", 9.0))
         enable_laggard_cut = bool(params.get("enable_laggard_cut", True))
@@ -297,11 +315,17 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
 
         pending_sells = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
         pending_buys = {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}
+        for po in portfolio.pending_orders:
+            if po.status in ("open", "partial") and po.remaining_qty > 0:
+                if po.side.strip().lower() == "sell":
+                    pending_sells.add(po.symbol.strip().upper())
+                elif po.side.strip().lower() == "buy":
+                    pending_buys.add(po.symbol.strip().upper())
 
-        # 1) RISK-REDUCING EXITS
+        # 1) RISK-REDUCING EXITS (always run even when strategy enabled=False)
         for raw_sym, pos in sorted(portfolio.positions.items()):
             sym = raw_sym.strip().upper()
-            if not self._is_owned_by_strategy(pos.owner_strategy_id):
+            if not self._is_owned_by_strategy(pos.owner_strategy_id, is_live_or_paper=is_live_or_paper):
                 continue
             if sym in pending_sells:
                 continue
@@ -319,6 +343,18 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             )
             price = metrics["price"]
             if price is None or price <= 0:
+                # P1: Never silently ignore quote failure on an exposed held position
+                if context is not None:
+                    context.risk_alerts.append(
+                        {
+                            "type": "QUOTE_FAILURE_HOLDING_EXPOSED",
+                            "symbol": sym,
+                            "strategy_id": self.strategy_id,
+                            "as_of": as_of,
+                            "is_leveraged": is_leveraged_etf(sym),
+                            "reasons": list(metrics.get("quote_reasons") or ["MISSING_LIVE_QUOTE"]),
+                        }
+                    )
                 continue
 
             bars = bars_up_to(market_data.get(sym), as_of)
@@ -422,6 +458,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     "benchmark_change_pct": regime.benchmark_change_pct,
                     "regime": regime.regime,
                     "holding_horizon": self.holding_horizon,
+                    "exit_stage": "signal_emitted",
                 },
                 feeds_used=["live_quotes", "market_regime"],
                 confidence=0.92,
@@ -433,6 +470,8 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                 projected_bp += sell_qty * price * (1.0 - buffer_rate)
 
         # 2) ENTRY GATES
+        if not bool(params.get("enabled", True)):
+            return sell_intents
         total_equity = float(portfolio.total_equity_usd)
         if total_equity <= 0 or not regime.allow_new_entries:
             return sell_intents
@@ -442,13 +481,18 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             max_dl = float(params.get("max_daily_loss_pct", 2.5))
             max_fail = int(params.get("max_consecutive_failures", 3))
             max_trades = int(params.get("max_daily_trades", 12))
+            eff_daily_pnl = acct.compute_daily_pnl_pct(current_equity_usd=total_equity)
             if (
                 acct.kill_switch_active
-                or (acct.daily_realized_pnl_pct + acct.daily_unrealized_pnl_pct) <= -abs(max_dl)
+                or eff_daily_pnl <= -abs(max_dl)
                 or acct.consecutive_order_failures >= max_fail
                 or acct.daily_trade_count >= max_trades
             ):
                 return sell_intents
+
+        # P0: In live/paper mode, missing live quotes MUST block all new buys
+        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+            return sell_intents
 
         req_ts = bool(params.get("require_quote_timestamp", True)) and effective_strict_live
         if effective_strict_live and context is not None and context.live_quote_details:
@@ -515,8 +559,6 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                 min_avg_dollar_volume_usd=float(params.get("min_avg_dollar_volume_usd", 20_000_000.0)),
                 max_spread_bps=max_spread_bps,
             )
-            if not candidates_pool:
-                candidates_pool = raw_pool
         else:
             candidates_pool = raw_pool
 
@@ -643,9 +685,11 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
 
             init_stop, _ = self._compute_dynamic_stop(price, price, atr14, params)
             init_tp = round_us_tick(price * (1.0 + take_profit_pct / 100.0))
-            risk_per_share = price - init_stop
-            reward_per_share = init_tp - price
-            if risk_per_share <= 0 or (reward_per_share / risk_per_share) < min_rrr:
+            rt_cost_bps = float(params.get("est_roundtrip_cost_bps", 22.0))
+            cost_per_share = price * (rt_cost_bps / 10000.0)
+            risk_per_share = (price - init_stop) + cost_per_share
+            reward_per_share = (init_tp - price) - cost_per_share
+            if risk_per_share <= 0 or reward_per_share <= 0 or (reward_per_share / risk_per_share) < min_rrr:
                 continue
             live_rrr = round(reward_per_share / risk_per_share, 2)
 
@@ -732,8 +776,14 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         base_pos_pct = max(0.01, float(params.get("position_size_pct", 0.18)))
         eff_pos_pct = base_pos_pct * regime.size_multiplier
 
+        risk_snap = compute_portfolio_risk_snapshot(portfolio)
         pending_sector_usd: dict[str, float] = {}
+        pending_sub_usd: dict[str, float] = {}
         pending_gross_usd = 0.0
+        current_open_risk_usd = risk_snap.open_stop_risk_usd
+        for po in portfolio.pending_orders:
+            if po.side.strip().lower() == "buy" and po.status in ("open", "partial") and po.remaining_notional_usd > 0:
+                pending_gross_usd += po.remaining_notional_usd
 
         buy_intents: list[OrderIntent] = []
         for cand in scored_candidates:
@@ -755,10 +805,14 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     risk_per_trade_pct=rpt_pct,
                     max_single_position_pct=float(params.get("max_single_position_pct", 0.18)),
                     max_sector_exposure_pct=float(params.get("max_sector_exposure_pct", 0.35)),
+                    max_sub_industry_exposure_pct=float(params.get("max_sub_industry_exposure_pct", 0.25)),
                     max_gross_exposure_pct=float(params.get("max_gross_exposure_pct", 0.95)),
+                    max_portfolio_open_risk_pct=float(params.get("max_portfolio_open_risk_pct", 4.0)),
+                    current_open_risk_usd=current_open_risk_usd,
                     min_order_usd=min_order_usd,
                     buffer_rate=buffer_rate,
                     pending_sector_notional=pending_sector_usd,
+                    pending_sub_industry_notional=pending_sub_usd,
                     pending_gross_notional=pending_gross_usd,
                 )
                 qty = float(sized.qty)
@@ -824,6 +878,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             spent = qty * price * (1.0 + buffer_rate)
             projected_bp = max(0.0, projected_bp - spent)
             pending_gross_usd += qty * price
+            current_open_risk_usd += qty * max(0.0, price - float(cand["stop_loss"]))
             if sec_etf:
                 pending_sector_usd[sec_etf] = pending_sector_usd.get(sec_etf, 0.0) + (qty * price)
 
@@ -848,11 +903,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             max_sec_pct = max(0.05, float(params.get("max_sector_exposure_pct", 0.35)))
             cur_holdings_usd = sum(max(0.0, float(pos.market_value_usd)) for pos in portfolio.positions.values())
             gross_headroom_usd = max(0.0, total_equity * max_gross_pct - cur_holdings_usd - pending_gross_usd)
-            cur_lev_usd = sum(
-                float(pos.market_value_usd or (pos.qty * pos.current_price))
-                for p_sym, pos in portfolio.positions.items()
-                if is_leveraged_etf(p_sym) and float(pos.qty) > 0
-            )
+            cur_lev_usd = risk_snap.leveraged_exposure_usd
             lev_headroom_usd = max(0.0, total_equity * max_lev_pct - cur_lev_usd)
             lev_budget_usd = min(lev_headroom_usd, total_equity * target_lev_pct, gross_headroom_usd, projected_bp)
 

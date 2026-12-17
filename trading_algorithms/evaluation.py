@@ -628,6 +628,8 @@ def run_full_v2_vs_v3_evaluation(
         by_regime[reg] = {
             "v2_baseline": _summarize_res(v2_res),
             "v3_full": _summarize_res(v3_res),
+            "v3_1_full": _summarize_res(v3_res),
+            "cash_baseline": {"return_pct": 0.0, "mdd_pct": 0.0, "sharpe": 0.0},
             "simple_momentum": _summarize_res(mom_res),
             "spy_bh": spy_bm,
             "qqq_bh": qqq_bm,
@@ -663,11 +665,16 @@ def run_full_v2_vs_v3_evaluation(
                 params={"upgrade_persistence": 2, "use_unsettled_sell_proceeds": False}
             ),
         ),
-        ("v3_full", IntradayMarketReactiveStrategy()),
+        ("v3_1_full", IntradayMarketReactiveStrategy()),
     ]
     ablation: list[dict[str, Any]] = []
     for label, strat in ablation_configs:
         res = run_strategy_backtest(strat, stress_ds, start_idx=warmup_days)
         ablation.append({"variant": label, **_summarize_res(res)})
 
-    return {"regimes": by_regime, "ablation_sharp_reversal": ablation}
+    return {
+        "evaluation_kind": "synthetic_stress_test",
+        "disclaimer": "Synthetic multi-regime stress test only; not evidence of live trading performance.",
+        "regimes": by_regime,
+        "ablation_sharp_reversal": ablation,
+    }

@@ -11,11 +11,12 @@ Key v3 upgrades over v2:
 
 from __future__ import annotations
 
+import datetime as dt
 import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from trading_algorithms.data_quality import validate_live_quote
+from trading_algorithms.data_quality import parse_iso_utc, validate_live_quote
 from trading_algorithms.models import LiveQuote, MarketContext, OHLCVBar
 from trading_algorithms.universe import (
     GICS_SECTOR_ETFS,
@@ -283,8 +284,10 @@ def apply_regime_hysteresis(
     regime_history: list[dict[str, Any]] | None,
     *,
     upgrade_persistence: int = 2,
+    now_utc: str | dt.datetime | None = None,
+    min_upgrade_elapsed_seconds: float = 0.0,
 ) -> tuple[str, bool]:
-    """Downgrade immediately on risk spikes; require `upgrade_persistence` readings to upgrade."""
+    """Downgrade immediately on risk spikes; require distinct confirming readings & elapsed time to upgrade."""
     if not regime_history or upgrade_persistence <= 1:
         return raw_regime, False
 
@@ -296,18 +299,42 @@ def apply_regime_hysteresis(
     if raw_sev >= prev_sev:
         return raw_regime, False
 
+    cur_ts = parse_iso_utc(now_utc) if isinstance(now_utc, str) else now_utc
+    if cur_ts is not None and cur_ts.tzinfo is None:
+        cur_ts = cur_ts.replace(tzinfo=dt.timezone.utc)
+
     # Risk upgrade (lower severity): require consecutive confirming raw_regime readings
+    # with distinct valid timestamps (when timestamps are provided) and minimum elapsed time.
+    seen_timestamps: set[str] = set()
+    if cur_ts is not None:
+        seen_timestamps.add(cur_ts.isoformat())
+    earliest_confirm_ts: dt.datetime | None = cur_ts
+
     confirming = 1  # current observation counts as 1
     for entry in reversed(regime_history):
         hist_raw = str(entry.get("raw_regime") or entry.get("regime") or "")
-        if REGIME_SEVERITY.get(hist_raw, 3) <= raw_sev:
-            confirming += 1
-        else:
+        if REGIME_SEVERITY.get(hist_raw, 3) > raw_sev:
             break
+        entry_ts_raw = entry.get("as_of") or entry.get("fetched_at")
+        entry_ts = parse_iso_utc(entry_ts_raw) if isinstance(entry_ts_raw, str) else None
+        if entry_ts is not None:
+            iso_key = entry_ts.isoformat()
+            if iso_key in seen_timestamps:
+                continue  # Duplicate quote timestamp does not count as a fresh confirmation
+            seen_timestamps.add(iso_key)
+            if earliest_confirm_ts is None or entry_ts < earliest_confirm_ts:
+                earliest_confirm_ts = entry_ts
+        confirming += 1
 
-    if confirming >= upgrade_persistence:
-        return raw_regime, False
-    return last_effective, True
+    if confirming < upgrade_persistence:
+        return last_effective, True
+
+    if min_upgrade_elapsed_seconds > 0 and cur_ts is not None and earliest_confirm_ts is not None:
+        elapsed = (cur_ts - earliest_confirm_ts).total_seconds()
+        if elapsed < min_upgrade_elapsed_seconds:
+            return last_effective, True
+
+    return raw_regime, False
 
 
 def evaluate_market_regime(
@@ -440,6 +467,15 @@ def evaluate_market_regime(
         reasons.append(f"leaders={','.join(leading_sectors)}")
 
     allow_entries, size_mult, max_pos_scale = _regime_profile(eff_regime, structural_trend)
+
+    # P0: Fail closed when strict_live_quotes=True and benchmark live quotes are missing/invalid
+    if strict_live_quotes:
+        valid_benchmarks = sum(1 for m in (spy_m, qqq_m, iwm_m) if m.get("quote_valid") and m.get("price"))
+        if valid_benchmarks < 2:
+            allow_entries = False
+            size_mult = 0.0
+            max_pos_scale = 0.0
+            reasons.append(f"INSUFFICIENT_LIVE_BENCHMARK_QUOTES:{valid_benchmarks}/3")
 
     return MarketRegimeSnapshot(
         regime=eff_regime,

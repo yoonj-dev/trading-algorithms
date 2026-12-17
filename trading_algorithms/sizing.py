@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 
 from trading_algorithms.models import PortfolioState
-from trading_algorithms.universe import get_gics_sector
+from trading_algorithms.universe import get_gics_sector, get_leverage_factor, get_sub_industry
 
 
 @dataclass(slots=True)
@@ -34,6 +34,11 @@ def calculate_risk_based_size(
     buffer_rate: float = 0.0020,
     pending_sector_notional: dict[str, float] | None = None,
     pending_gross_notional: float = 0.0,
+    max_portfolio_open_risk_pct: float | None = None,
+    current_open_risk_usd: float = 0.0,
+    max_sub_industry_exposure_pct: float | None = None,
+    pending_sub_industry_notional: dict[str, float] | None = None,
+    leverage_factor: float | None = None,
 ) -> SizingResult:
     """Compute share quantity from account risk budget and stop distance with portfolio caps."""
     total_equity = float(portfolio.total_equity_usd)
@@ -60,17 +65,18 @@ def calculate_risk_based_size(
         (total_equity * max(0.0, float(max_gross_exposure_pct))) - cur_holdings - pending_gross_notional,
     )
 
-    # 4) GICS sector exposure cap
+    # 4) GICS sector exposure cap (leverage-adjusted)
+    lev = float(leverage_factor) if (leverage_factor is not None and leverage_factor > 0) else get_leverage_factor(symbol)
     sector = get_gics_sector(symbol)
     sector_cap_remaining = total_equity * max(0.05, float(max_sector_exposure_pct))
     if sector is not None:
         cur_sector_val = sum(
-            max(0.0, float(p.market_value_usd))
+            max(0.0, float(p.market_value_usd)) * get_leverage_factor(s)
             for s, p in portfolio.positions.items()
             if get_gics_sector(s) == sector
         )
         cur_sector_val += float((pending_sector_notional or {}).get(sector, 0.0))
-        sector_cap_remaining = max(0.0, sector_cap_remaining - cur_sector_val)
+        sector_cap_remaining = max(0.0, (sector_cap_remaining - cur_sector_val) / lev)
 
     # 5) Available buying power cap (caller passes buying power already net of reserved funds)
     eff_bp = max(0.0, float(available_buying_power))
@@ -82,6 +88,27 @@ def calculate_risk_based_size(
         ("gross_exposure_cap", gross_cap_remaining),
         ("buying_power", eff_bp / (1.0 + buffer_rate)),
     ]
+
+    # 6) Optional sub-industry exposure cap (e.g., SMH, IGV; leverage-adjusted)
+    if max_sub_industry_exposure_pct is not None:
+        sub = get_sub_industry(symbol)
+        if sub is not None:
+            sub_cap_usd = total_equity * max(0.05, float(max_sub_industry_exposure_pct))
+            cur_sub_val = sum(
+                max(0.0, float(p.market_value_usd)) * get_leverage_factor(s)
+                for s, p in portfolio.positions.items()
+                if get_sub_industry(s) == sub
+            )
+            cur_sub_val += float((pending_sub_industry_notional or {}).get(sub, 0.0))
+            sub_rem = max(0.0, (sub_cap_usd - cur_sub_val) / lev)
+            caps.append(("sub_industry_exposure_cap", sub_rem))
+
+    # 7) Optional portfolio-wide open stop-loss risk budget cap
+    if max_portfolio_open_risk_pct is not None and max_portfolio_open_risk_pct > 0:
+        max_open_risk_usd = total_equity * (float(max_portfolio_open_risk_pct) / 100.0)
+        rem_open_risk = max(0.0, max_open_risk_usd - max(0.0, float(current_open_risk_usd)))
+        open_risk_notional = (rem_open_risk / stop_dist) * entry_price
+        caps.append(("portfolio_open_risk_cap", open_risk_notional))
     capped_by, allowed_notional = min(caps, key=lambda kv: kv[1])
 
     qty = float(math.floor(allowed_notional / entry_price))

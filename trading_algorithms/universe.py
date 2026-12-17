@@ -45,6 +45,13 @@ LEVERAGED_INTRADAY_ETFS: dict[str, str] = {
     "QLD": "XLK",    # 2x Nasdaq-100 -> tracks QQQ/XLK
 }
 
+LEVERAGED_ETF_META: dict[str, dict[str, Any]] = {
+    "SOXL": {"leverage": 3.0, "underlying": "SMH", "sector": "XLK", "sub_industry": "SMH"},
+    "TQQQ": {"leverage": 3.0, "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "TECL": {"leverage": 3.0, "underlying": "XLK", "sector": "XLK", "sub_industry": None},
+    "QLD": {"leverage": 2.0, "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+}
+
 # Backward-compatible union used for quote pre-fetching
 SECTOR_ETFS: dict[str, str] = {
     **GICS_SECTOR_ETFS,
@@ -123,6 +130,11 @@ def is_leveraged_etf(symbol: str) -> bool:
     return symbol.strip().upper() in LEVERAGED_INTRADAY_ETFS
 
 
+def get_leverage_factor(symbol: str) -> float:
+    meta = LEVERAGED_ETF_META.get(symbol.strip().upper())
+    return float(meta["leverage"]) if meta else 1.0
+
+
 def compute_avg_dollar_volume(bars: list[OHLCVBar] | None, lookback: int = 20) -> float | None:
     """Compute average daily dollar volume (close * volume) over trailing bars."""
     if not bars:
@@ -143,6 +155,14 @@ def compute_rvol(
 ) -> float | None:
     """Compute Relative Volume (RVOL) adjusted for fraction of regular session elapsed."""
     if isinstance(quote_or_vol, LiveQuote):
+        # Never mix partial-exchange volume (e.g. IEX ~2.5% share) with consolidated ADV
+        src_l = str(quote_or_vol.source or "").strip().lower()
+        scope_l = str(quote_or_vol.volume_scope or "consolidated").strip().lower()
+        if (
+            scope_l == "partial_exchange"
+            or src_l in ("alpaca_iex", "alpaca_iex_mid", "tiingo_iex")
+        ) and quote_or_vol.avg_daily_volume is None:
+            return None
         cur_vol = quote_or_vol.volume
         avg_vol = avg_daily_volume if avg_daily_volume is not None else quote_or_vol.avg_daily_volume
     else:

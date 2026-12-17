@@ -38,6 +38,32 @@ class LiveQuote:
     avg_daily_volume: float | None = None
     halted: bool = False
     source: str = ""
+    volume_scope: str = "consolidated"  # "consolidated" | "partial_exchange" | "unknown"
+
+
+@dataclass(slots=True)
+class PendingOrder:
+    """Open or partially filled order tracked for risk, exposure, and buying-power accounting."""
+
+    order_id: str
+    symbol: str
+    side: str  # "buy" | "sell"
+    qty: float
+    filled_qty: float = 0.0
+    limit_price: float = 0.0
+    stop_loss: float | None = None
+    owner_strategy_id: str | None = None
+    status: str = "open"  # "open" | "partial" | "cancelled" | "filled"
+
+    @property
+    def remaining_qty(self) -> float:
+        if self.status in ("cancelled", "filled"):
+            return 0.0
+        return max(0.0, float(self.qty) - float(self.filled_qty))
+
+    @property
+    def remaining_notional_usd(self) -> float:
+        return self.remaining_qty * max(0.0, float(self.limit_price))
 
 
 @dataclass(slots=True)
@@ -66,10 +92,25 @@ class AccountRiskState:
     daily_trade_count: int = 0
     kill_switch_active: bool = False
     stopped_out_today: set[str] = field(default_factory=set)
+    prev_day_equity_usd: float | None = None
+    net_cash_flow_usd: float = 0.0
+    daily_realized_pnl_usd: float = 0.0
+    daily_unrealized_pnl_usd: float = 0.0
 
     @property
     def daily_total_pnl_pct(self) -> float:
         return self.daily_realized_pnl_pct + self.daily_unrealized_pnl_pct
+
+    def compute_daily_pnl_pct(self, current_equity_usd: float | None = None) -> float:
+        """Compute cash-flow-adjusted daily return % from previous day's closing equity."""
+        if self.prev_day_equity_usd is not None and self.prev_day_equity_usd > 0:
+            if current_equity_usd is not None:
+                net_pnl = float(current_equity_usd) - float(self.prev_day_equity_usd) - float(self.net_cash_flow_usd)
+                return round((net_pnl / float(self.prev_day_equity_usd)) * 100.0, 4)
+            if self.daily_realized_pnl_usd != 0.0 or self.daily_unrealized_pnl_usd != 0.0:
+                net_pnl = float(self.daily_realized_pnl_usd) + float(self.daily_unrealized_pnl_usd)
+                return round((net_pnl / float(self.prev_day_equity_usd)) * 100.0, 4)
+        return self.daily_total_pnl_pct
 
 
 @dataclass(slots=True)
@@ -84,7 +125,18 @@ class PortfolioState:
     pending_buy_symbols: set[str] = field(default_factory=set)
     pending_sell_symbols: set[str] = field(default_factory=set)
     reserved_buying_power_usd: float = 0.0
+    pending_orders: list[PendingOrder] = field(default_factory=list)
     account_risk: AccountRiskState = field(default_factory=AccountRiskState)
+
+    def effective_available_buying_power_usd(self) -> float:
+        """Buying power net of explicitly reserved funds and open/partial pending buy orders."""
+        pending_buy_notional = sum(
+            o.remaining_notional_usd
+            for o in self.pending_orders
+            if o.side.strip().lower() == "buy" and o.status in ("open", "partial")
+        )
+        reserved = max(float(self.reserved_buying_power_usd), pending_buy_notional)
+        return max(0.0, float(self.buying_power_usd) - reserved)
 
 
 @dataclass(slots=True)
@@ -116,6 +168,8 @@ class MarketContext:
     market_regime: dict[str, Any] = field(default_factory=dict)
     market_session: dict[str, Any] = field(default_factory=dict)
     regime_history: list[dict[str, Any]] = field(default_factory=list)
+    execution_mode: str = "backtest"  # "live" | "paper" | "backtest"
+    risk_alerts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
