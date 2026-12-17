@@ -232,7 +232,7 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
             if detail is not None:
                 qv = validate_live_quote(detail, now_utc=(context.fetched_at or None) if context else None, max_age_seconds=max_q_age, max_spread_bps=max_spread, require_timestamp=is_live_or_paper)
                 if not qv.valid:
-                    exclusions.append({"symbol": sym, "reason": f"INVALID_QUOTE:{qv.reason}"})
+                    exclusions.append({"symbol": sym, "reason": f"INVALID_QUOTE:{','.join(qv.reasons)}"})
                     continue
 
             bars = bars_up_to(market_data.get(sym), as_of)

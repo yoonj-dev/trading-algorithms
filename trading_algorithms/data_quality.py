@@ -35,6 +35,10 @@ class QuoteValidationResult:
     age_seconds: float | None = None
     spread_bps: float | None = None
 
+    @property
+    def reason(self) -> str:
+        return ",".join(self.reasons)
+
 
 def validate_live_quote(
     quote: LiveQuote | None,

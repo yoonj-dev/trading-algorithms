@@ -130,6 +130,15 @@ class TestPhase1AggressiveStrategies:
         buys_flat = [it for it in strat.generate_signals(as_of, {"AAPL": bars, "SPY": spy}, pf_flat) if it.side == "buy"]
         assert len(buys_flat) == 1 and buys_flat[0].symbol == "AAPL"
 
+        # Stale/halted live quote in live mode must record exclusion without AttributeError on QuoteValidationResult
+        ctx_bad = MarketContext(
+            fetched_at=f"{as_of}T15:00:00Z",
+            execution_mode="live",
+            live_quote_details={"AAPL": LiveQuote("AAPL", 102.5, halted=True, as_of=f"{as_of}T15:00:00Z")},
+        )
+        assert strat.generate_signals(as_of, {"AAPL": bars, "SPY": spy}, pf_flat, context=ctx_bad) == []
+        assert any("INVALID_QUOTE" in e["reason"] for e in ctx_bad.strategy_diagnostics["short_term_mean_reversion"]["exclusions"])
+
     def test_orb_breakout_entry_and_eod_flatten(self) -> None:
         bars = _bars(100.0, n=25, step=0.2)
         spy = _bars(500.0, n=25, step=0.2)
