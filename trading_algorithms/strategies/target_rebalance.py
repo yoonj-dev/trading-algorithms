@@ -1,4 +1,4 @@
-"""Target Rebalance strategy with drift threshold and optional VIX defensive tilt."""
+"""Target Rebalance strategy (v3.1 — Ownership Safety, Allocated Equity, Weight Validation & Cost-Aware Drift)."""
 
 from __future__ import annotations
 
@@ -10,23 +10,38 @@ from trading_algorithms.strategies.base import BaseStrategy, bars_up_to
 
 
 class TargetRebalanceStrategy(BaseStrategy):
-    """Portfolio target-weight rebalancing triggered only when drift exceeds threshold."""
+    """Portfolio target-weight rebalancing triggered only when drift exceeds cost-aware threshold."""
 
     strategy_id = "target_rebalance"
-    display_name = "Target Rebalance"
+    display_name = "Target Rebalance (v3.1)"
+    holding_horizon = "strategic_rebalance"
+    overnight_hold_policy = "hold_overnight"
     description = (
-        "Portfolio target-weight rebalancing triggered only when position drift "
-        "exceeds the configured threshold."
+        "Allocated-capital target-weight rebalancing with strict ownership isolation, "
+        "target weight sum validation, cost-aware drift bands, and repeat-order prevention."
     )
     default_params: dict[str, Any] = {
         "targets": {"SPY": 0.40, "QQQ": 0.25, "SCHD": 0.20, "TLT": 0.15},
         "drift_threshold_pct": 5.0,
+        "round_trip_cost_bps": 18.0,
+        "cost_drift_multiplier": 5.0,
         "min_order_usd": 25.0,
         "use_vix_defensive_tilt": False,
         "vix_tilt_threshold": 28.0,
         "defensive_symbol": "TLT",
         "defensive_shift_pct": 0.15,
+        "capital_allocation_pct": 1.0,
+        "enforce_position_ownership": True,
+        "use_unsettled_sell_proceeds": False,
     }
+
+    @classmethod
+    def merge_params(cls, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = super().merge_params(overrides)
+        # Replace `targets` dict wholesale when explicitly provided instead of merging onto default 4-ETF weights
+        if isinstance(overrides, dict) and "targets" in overrides and isinstance(overrides["targets"], dict):
+            merged["targets"] = dict(overrides["targets"])
+        return merged
 
     def generate_signals(
         self,
@@ -40,23 +55,37 @@ class TargetRebalanceStrategy(BaseStrategy):
         if not isinstance(raw_targets, dict) or not raw_targets:
             return []
 
-        eff_targets: dict[str, float] = {
-            str(sym).strip().upper(): float(wt)
-            for sym, wt in raw_targets.items()
-            if str(sym).strip() and float(wt) >= 0.0
-        }
-        if not eff_targets:
+        eff_targets: dict[str, float] = {}
+        for sym, wt in raw_targets.items():
+            s = str(sym).strip().upper()
+            try:
+                w = float(wt)
+            except (TypeError, ValueError):
+                return []
+            if not s or not math.isfinite(w) or w < 0.0:
+                return []
+            eff_targets[s] = w
+
+        target_weight_sum = sum(eff_targets.values())
+        if not eff_targets or target_weight_sum <= 0.0 or target_weight_sum > 1.0 + 1e-6:
             return []
 
-        drift_threshold_pct = float(params.get("drift_threshold_pct", 5.0))
+        base_drift_pct = max(0.0, float(params.get("drift_threshold_pct", 5.0)))
+        rt_cost_bps = max(0.0, float(params.get("round_trip_cost_bps", 18.0)))
+        cost_mult = max(0.0, float(params.get("cost_drift_multiplier", 5.0)))
+        # Cost-aware drift threshold prevents churning when round-trip costs exceed rebalance benefit
+        eff_drift_threshold_pct = max(base_drift_pct, (rt_cost_bps / 100.0) * cost_mult)
+
         min_order_usd = float(params.get("min_order_usd", 25.0))
         use_vix_tilt = bool(params.get("use_vix_defensive_tilt", False))
         vix_tilt_threshold = float(params.get("vix_tilt_threshold", 28.0))
         defensive_symbol = str(params.get("defensive_symbol") or "TLT").strip().upper()
         defensive_shift_pct = max(0.0, float(params.get("defensive_shift_pct", 0.15)))
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        is_live_or_paper = exec_mode in ("live", "paper")
 
-        total_equity = float(portfolio.total_equity_usd)
-        if total_equity <= 0:
+        allocated_equity = self.strategy_allocated_equity(portfolio)
+        if allocated_equity <= 0:
             return []
 
         feeds_used = ["market_data"]
@@ -75,24 +104,29 @@ class TargetRebalanceStrategy(BaseStrategy):
                     eff_targets[defensive_symbol] = eff_targets.get(defensive_symbol, 0.0) + actual_shift
                     tilt_applied = True
 
-        all_symbols = sorted(
-            set(eff_targets.keys())
-            | {
-                sym.strip().upper()
-                for sym, pos in portfolio.positions.items()
-                if float(pos.qty) > 0
-            }
-        )
+        # Strictly restrict symbol universe to targets + positions OWNED by target_rebalance
+        # (NEVER liquidate manual holdings or positions owned by other strategies!)
+        owned_positions = {
+            sym.strip().upper(): pos
+            for sym, pos in portfolio.positions.items()
+            if float(pos.qty) > 0 and self.is_owned_by_strategy(pos.owner_strategy_id, context=context)
+        }
+        all_symbols = sorted(set(eff_targets.keys()) | set(owned_positions.keys()))
 
         buffer_rate = 0.0020
         sell_candidates: list[dict[str, Any]] = []
         buy_candidates: list[dict[str, Any]] = []
 
         for sym in all_symbols:
+            if self.has_pending_order_for(portfolio, sym):
+                continue
             bars = bars_up_to(market_data.get(sym), as_of)
-            pos = portfolio.positions.get(sym)
+            pos = owned_positions.get(sym)
+            live_px = (context.live_quotes or {}).get(sym) if context else None
             price = 0.0
-            if bars:
+            if live_px is not None and float(live_px) > 0:
+                price = float(live_px)
+            elif bars:
                 price = float(bars[-1].close)
             elif pos is not None and float(pos.current_price) > 0:
                 price = float(pos.current_price)
@@ -102,11 +136,11 @@ class TargetRebalanceStrategy(BaseStrategy):
 
             cur_qty = float(pos.qty) if pos else 0.0
             cur_val = cur_qty * price
-            cur_weight = cur_val / total_equity
+            cur_weight = cur_val / allocated_equity
             target_weight = float(eff_targets.get(sym, 0.0))
             drift_pct = (cur_weight - target_weight) * 100.0
 
-            if abs(drift_pct) < drift_threshold_pct:
+            if abs(drift_pct) < eff_drift_threshold_pct:
                 continue
 
             entry = {
@@ -126,15 +160,16 @@ class TargetRebalanceStrategy(BaseStrategy):
 
         sell_intents: list[OrderIntent] = []
         buy_intents: list[OrderIntent] = []
-        projected_bp = float(portfolio.buying_power_usd)
+        # Never pre-credit unsettled sell proceeds
+        projected_bp = self.effective_buying_power(portfolio)
 
-        # 1) Sells first
+        # 1) Sells first (strictly owned positions only)
         for item in sorted(sell_candidates, key=lambda x: x["drift_pct"], reverse=True):
             pos = item["pos"]
             if pos is None or float(pos.sellable_qty) < 1.0:
                 continue
             price = item["price"]
-            target_val = item["target_weight"] * total_equity
+            target_val = item["target_weight"] * allocated_equity
             excess_usd = item["cur_val"] - target_val
             if item["target_weight"] == 0.0:
                 qty = math.floor(float(pos.sellable_qty))
@@ -146,12 +181,12 @@ class TargetRebalanceStrategy(BaseStrategy):
             if notional < min_order_usd:
                 continue
 
-            projected_bp += notional * (1.0 - buffer_rate)
             indicators = {
                 "current_weight": round(item["cur_weight"], 4),
                 "target_weight": round(item["target_weight"], 4),
                 "drift_pct": round(item["drift_pct"], 2),
-                "drift_threshold_pct": drift_threshold_pct,
+                "drift_threshold_pct": round(eff_drift_threshold_pct, 2),
+                "allocated_equity_usd": round(allocated_equity, 2),
                 "vix": vix_val,
                 "vix_defensive_tilt": tilt_applied,
             }
@@ -171,12 +206,20 @@ class TargetRebalanceStrategy(BaseStrategy):
                 feeds_used=feeds_used,
                 confidence=min(0.95, 0.65 + abs(item["drift_pct"]) / 50.0),
             )
+            intent.is_risk_reducing = True
             sell_intents.append(intent)
 
-        # 2) Buys second (largest underweight first)
+        # 2) Buys second (blocked if disabled, risk-halted, session closed, or missing live quotes in live/paper)
+        if not bool(params.get("enabled", True)):
+            return sell_intents
+        if not self.account_risk_allows_entry(portfolio) or not self.session_allows_entry(context):
+            return sell_intents
+        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+            return sell_intents
+
         for item in sorted(buy_candidates, key=lambda x: x["drift_pct"]):
             price = item["price"]
-            target_val = item["target_weight"] * total_equity
+            target_val = item["target_weight"] * allocated_equity
             deficit_usd = target_val - item["cur_val"]
             if deficit_usd < min_order_usd:
                 continue
@@ -193,7 +236,8 @@ class TargetRebalanceStrategy(BaseStrategy):
                 "current_weight": round(item["cur_weight"], 4),
                 "target_weight": round(item["target_weight"], 4),
                 "drift_pct": round(item["drift_pct"], 2),
-                "drift_threshold_pct": drift_threshold_pct,
+                "drift_threshold_pct": round(eff_drift_threshold_pct, 2),
+                "allocated_equity_usd": round(allocated_equity, 2),
                 "vix": vix_val,
                 "vix_defensive_tilt": tilt_applied,
             }

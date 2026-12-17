@@ -5,9 +5,11 @@ from trading_algorithms.config_schema import (
     POLICY_FIELD_SPECS,
     SAFETY_GUARD_SPECS,
     SCHEMA_VERSION,
+    STRATEGY_FIELD_SPECS,
     ConfigFieldSpec,
     ValidationResult,
     export_config_schema,
+    validate_multi_strategy_config,
     validate_strategy_config,
 )
 from trading_algorithms.data_quality import (
@@ -36,10 +38,12 @@ from trading_algorithms.event_backtest import (
     run_event_intraday_backtest,
 )
 from trading_algorithms.portfolio_risk import (
+    CoordinationReport,
     PortfolioCoordinator,
     PortfolioRiskSnapshot,
     StrategySlot,
     compute_portfolio_risk_snapshot,
+    compute_return_correlation,
 )
 from trading_algorithms.regime import (
     BENCHMARK_ETFS,
@@ -77,6 +81,7 @@ from trading_algorithms.strategies import (
 )
 from trading_algorithms.universe import (
     CROSS_SECTOR_LIQUID_SEED,
+    ETF_UNDERLYING_GROUP_MAP,
     GICS_SECTOR_ETFS,
     SUB_INDUSTRY_ETFS,
     TICKER_GICS_SECTOR_MAP,
@@ -84,6 +89,7 @@ from trading_algorithms.universe import (
     compute_avg_dollar_volume,
     compute_rvol,
     get_ticker_gics_sector,
+    get_underlying_group,
 )
 
 __all__ = [

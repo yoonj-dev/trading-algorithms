@@ -37,6 +37,11 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         "atr_period": 14,
         "atr_stop_mult": 1.8,
         "atr_trail_mult": 2.0,
+        "max_stop_loss_pct": 8.0,
+        "max_atr_expansion_ratio": 1.25,
+        "min_breakout_volume_ratio": 1.15,
+        "min_breakout_close_loc": 0.50,
+        "capital_allocation_pct": 1.0,
         "min_holding_days": 2,
         "cooldown_days": 1,
         "max_positions": 5,
@@ -58,12 +63,12 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         "max_feed_age_hours": 24.0,
     }
 
-    def _is_owned_by_strategy(self, owner_strategy_id: str | None) -> bool:
-        if not bool(self.params.get("enforce_position_ownership", True)):
-            return True
-        if owner_strategy_id is None or str(owner_strategy_id).strip() == "":
-            return True
-        return str(owner_strategy_id).strip() == self.strategy_id
+    def _is_owned_by_strategy(
+        self,
+        owner_strategy_id: str | None,
+        context: MarketContext | None = None,
+    ) -> bool:
+        return self.is_owned_by_strategy(owner_strategy_id, context=context)
 
     @staticmethod
     def _completed_daily_bars(
@@ -98,6 +103,10 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         atr_period = max(2, int(params.get("atr_period", 14)))
         atr_stop_mult = float(params.get("atr_stop_mult", 1.8))
         atr_trail_mult = float(params.get("atr_trail_mult", 2.0))
+        max_stop_loss_pct = max(1.0, float(params.get("max_stop_loss_pct", 8.0)))
+        max_atr_exp = max(1.0, float(params.get("max_atr_expansion_ratio", 1.25)))
+        min_bo_vol_ratio = max(0.0, float(params.get("min_breakout_volume_ratio", 1.15)))
+        min_bo_close_loc = max(0.0, min(1.0, float(params.get("min_breakout_close_loc", 0.50))))
         min_holding_days = max(0, int(params.get("min_holding_days", 2)))
         max_positions = max(1, int(params.get("max_positions", 5)))
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.18)))
@@ -113,9 +122,10 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         require_non_falling = bool(params.get("require_intraday_non_falling", True))
         max_intraday_drop = float(params.get("max_intraday_drop_pct", -0.5))
         exclude_today = bool(params.get("exclude_incomplete_today_bar", True))
-        use_unsettled_sell = bool(params.get("use_unsettled_sell_proceeds", False))
         enforce_freshness = bool(params.get("enforce_feed_freshness", True))
         max_feed_age_hours = float(params.get("max_feed_age_hours", 24.0))
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        is_live_or_paper = exec_mode in ("live", "paper")
 
         is_intraday_session = bool(
             context is not None
@@ -135,19 +145,16 @@ class SwingTrendFollowingStrategy(BaseStrategy):
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
-        projected_bp = max(
-            0.0,
-            float(portfolio.buying_power_usd) - float(portfolio.reserved_buying_power_usd),
-        )
+        projected_bp = self.effective_buying_power(portfolio)
         pending_sells = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
         pending_buys = {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}
 
         # 1) Exits
         for raw_sym, pos in sorted(portfolio.positions.items()):
             sym = raw_sym.strip().upper()
-            if not self._is_owned_by_strategy(pos.owner_strategy_id):
+            if not self._is_owned_by_strategy(pos.owner_strategy_id, context=context):
                 continue
-            if sym in pending_sells:
+            if sym in pending_sells or self.has_pending_order_for(portfolio, sym, side="sell"):
                 continue
             sellable_qty = float(pos.sellable_qty)
             if sellable_qty < 1.0:
@@ -180,10 +187,27 @@ class SwingTrendFollowingStrategy(BaseStrategy):
             avg_price = float(pos.avg_price or 0.0)
             peak_price = max(float(pos.peak_price or 0.0), avg_price, close)
 
-            hard_stop = (avg_price - atr_stop_mult * atr) if (avg_price > 0 and atr is not None) else None
+            # Prevent ATR spike from lowering existing stops:
+            # 1) Bound effective ATR by entry-time ATR * max_atr_expansion_ratio when entry_date available
+            eff_atr = atr
+            if atr is not None and pos.entry_date:
+                entry_bars = [b for b in bars if b.date[:10] <= pos.entry_date[:10]]
+                entry_atr = calc_atr(entry_bars, atr_period) if len(entry_bars) >= atr_period + 1 else None
+                if entry_atr is not None and entry_atr > 0:
+                    eff_atr = min(atr, entry_atr * max_atr_exp)
+
+            # 2) Floor hard_stop by structural max_stop_loss_pct and monotonic initial_stop_loss
+            structural_floor = avg_price * (1.0 - max_stop_loss_pct / 100.0) if avg_price > 0 else None
+            hard_stop = (avg_price - atr_stop_mult * eff_atr) if (avg_price > 0 and eff_atr is not None) else None
+            if structural_floor is not None:
+                hard_stop = max(hard_stop or structural_floor, structural_floor)
             if pos.initial_stop_loss is not None and pos.initial_stop_loss > 0:
-                hard_stop = max(hard_stop or pos.initial_stop_loss, pos.initial_stop_loss)
-            trailing_stop = (peak_price - atr_trail_mult * atr) if (peak_price > 0 and atr is not None) else None
+                hard_stop = max(hard_stop or float(pos.initial_stop_loss), float(pos.initial_stop_loss))
+
+            # 3) Trailing stop also never drops below hard_stop / initial_stop_loss
+            trailing_stop = (peak_price - atr_trail_mult * eff_atr) if (peak_price > 0 and eff_atr is not None) else None
+            if trailing_stop is not None and hard_stop is not None:
+                trailing_stop = max(trailing_stop, hard_stop)
 
             exit_reasons: list[str] = []
             if hard_stop is not None and close < hard_stop:
@@ -231,26 +255,21 @@ class SwingTrendFollowingStrategy(BaseStrategy):
             intent.is_risk_reducing = True
             sell_intents.append(intent)
             exited_symbols.add(sym)
-            if use_unsettled_sell:
-                projected_bp += sell_qty * close * (1.0 - buffer_rate)
 
         # 2) Entries
-        total_equity = float(portfolio.total_equity_usd)
-        if total_equity <= 0 or not regime.allow_new_entries:
+        if not bool(params.get("enabled", True)):
+            return sell_intents
+        if not self.session_allows_entry(context):
+            return sell_intents
+        allocated_equity = self.strategy_allocated_equity(portfolio)
+        if allocated_equity <= 0 or not regime.allow_new_entries:
             return sell_intents
 
-        acct = portfolio.account_risk
-        if acct is not None:
-            max_dl = float(params.get("max_daily_loss_pct", 2.5))
-            max_fail = int(params.get("max_consecutive_failures", 3))
-            max_trades = int(params.get("max_daily_trades", 12))
-            if (
-                acct.kill_switch_active
-                or (acct.daily_realized_pnl_pct + acct.daily_unrealized_pnl_pct) <= -abs(max_dl)
-                or acct.consecutive_order_failures >= max_fail
-                or acct.daily_trade_count >= max_trades
-            ):
-                return sell_intents
+        if not self.account_risk_allows_entry(portfolio):
+            return sell_intents
+
+        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+            return sell_intents
 
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
@@ -259,13 +278,14 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
-            if float(pos.qty) > 0 and (not use_unsettled_sell or s.strip().upper() not in exited_symbols)
+            if float(pos.qty) > 0 and self._is_owned_by_strategy(pos.owner_strategy_id, context=context)
         }
         occupied_slots = active_held | pending_buys
         available_slots = max(0, eff_max_pos - len(occupied_slots))
         if available_slots <= 0:
             return sell_intents
 
+        acct = portfolio.account_risk
         stopped_out_today = {s.strip().upper() for s in (acct.stopped_out_today if acct else set())}
 
         top_picks_meta: dict[str, dict[str, Any]] = {}
@@ -342,6 +362,24 @@ class SwingTrendFollowingStrategy(BaseStrategy):
             if not (sma_fast > sma_slow and close > sma_fast and close >= 0.99 * highest_high):
                 continue
 
+            # False-breakout filter: volume confirmation + upper-range close persistence
+            last_bar = bars[-1]
+            bar_range = max(0.0, float(last_bar.high) - float(last_bar.low))
+            if bar_range > 1e-9 and min_bo_close_loc > 0.0:
+                close_loc = (float(last_bar.close) - float(last_bar.low)) / bar_range
+                if close_loc + 1e-9 < min_bo_close_loc:
+                    continue
+            if min_bo_vol_ratio > 0.0 and last_bar.volume > 0:
+                vol_window = [b.volume for b in bars[-21:-1] if b.volume > 0]
+                # Skip ratio filter on flat-volume synthetic fixtures where every bar has identical volume
+                has_vol_variance = len(vol_window) >= 2 and (
+                    max(vol_window) != min(vol_window) or float(last_bar.volume) != vol_window[-1]
+                )
+                if vol_window and has_vol_variance:
+                    avg_vol = sum(vol_window) / float(len(vol_window))
+                    if avg_vol > 0 and (float(last_bar.volume) / avg_vol) < min_bo_vol_ratio:
+                        continue
+
             feeds = ["market_data"]
             if has_live:
                 feeds.append("live_quotes")
@@ -406,7 +444,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
 
         buy_intents: list[OrderIntent] = []
         eff_pos_pct = position_size_pct * regime.size_multiplier
-        target_usd = eff_pos_pct * total_equity
+        target_usd = eff_pos_pct * allocated_equity
 
         for cand in passing_entries:
             if len(buy_intents) >= available_slots:

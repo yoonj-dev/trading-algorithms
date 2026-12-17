@@ -15,7 +15,7 @@ from trading_algorithms.risk_rules import EXCHANGE_ALIAS_TO_PRICE
 STATIC_EXCHANGE_MAP: dict[str, str] = {
     "SPY": "AX",
     "SCHD": "AX",
-    "SGOV": "AX",
+    "SGOV": "NY",
     "GLD": "AX",
     "BIL": "AX",
     "IWM": "AX",
@@ -251,6 +251,99 @@ class BaseStrategy(ABC):
             feeds_used=clean_feeds,
             confidence=round(max(0.0, min(1.0, float(confidence))), 4),
         )
+
+    def is_owned_by_strategy(
+        self,
+        owner_strategy_id: str | None,
+        context: MarketContext | None = None,
+    ) -> bool:
+        """Unified position ownership guard across all 5 strategies.
+
+        In `live` / `paper` execution modes, positions with missing/unknown `owner_strategy_id`
+        are NEVER treated as owned (preventing accidental liquidation of manual or foreign holdings).
+        """
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        enforce = bool(self.params.get("enforce_position_ownership", True)) or exec_mode in ("live", "paper")
+        if not enforce:
+            return True
+        owner = str(owner_strategy_id or "").strip()
+        if not owner:
+            return exec_mode not in ("live", "paper")
+        return owner == self.strategy_id
+
+    def strategy_allocated_equity(self, portfolio: PortfolioState) -> float:
+        """Return strategy-scoped equity budget (`total_equity_usd * capital_allocation_pct`)."""
+        total_eq = max(0.0, float(portfolio.total_equity_usd))
+        alloc_pct = float(self.params.get("capital_allocation_pct", 1.0))
+        alloc_pct = max(0.0, min(1.0, alloc_pct))
+        return total_eq * alloc_pct
+
+    @staticmethod
+    def effective_buying_power(portfolio: PortfolioState) -> float:
+        """Return available buying power excluding reserved cash and open/partial pending buys.
+
+        Never pre-credits unsettled sell proceeds.
+        """
+        return portfolio.effective_available_buying_power_usd()
+
+    def account_risk_allows_entry(self, portfolio: PortfolioState) -> bool:
+        """Unified account-level risk gate for new BUY entries (exits remain permitted)."""
+        acct = portfolio.account_risk
+        if acct is None:
+            return True
+        if acct.kill_switch_active:
+            return False
+        max_dl = abs(float(self.params.get("max_daily_loss_pct", 2.5)))
+        max_fail = int(self.params.get("max_consecutive_failures", 3))
+        max_trades = int(self.params.get("max_daily_trades", 12))
+        daily_pnl = acct.compute_daily_pnl_pct(current_equity_usd=float(portfolio.total_equity_usd))
+        if daily_pnl <= -max_dl:
+            return False
+        if acct.consecutive_order_failures >= max_fail:
+            return False
+        if acct.daily_trade_count >= max_trades:
+            return False
+        return True
+
+    def session_allows_entry(self, context: MarketContext | None) -> bool:
+        """Unified trading session check for new BUY entries in live/paper modes (exits remain allowed)."""
+        if context is None or not isinstance(context.market_session, dict) or not context.market_session:
+            return True
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        if exec_mode not in ("live", "paper"):
+            return True
+        ms = context.market_session
+        session = str(ms.get("session") or "").strip().lower()
+        if session == "closed":
+            return False
+        if ms.get("is_open_extended") is False and ms.get("is_open_regular") is False:
+            return False
+        allow_ext_entries = bool(self.params.get("allow_extended_entries", False))
+        if not allow_ext_entries and session in ("pre_market", "after_hours", "day_market"):
+            return False
+        return True
+
+    @staticmethod
+    def has_pending_order_for(
+        portfolio: PortfolioState,
+        symbol: str,
+        side: str | None = None,
+    ) -> bool:
+        """Check whether an open/partial pending order already exists for `symbol` (and optional `side`)."""
+        sym = symbol.strip().upper()
+        side_l = side.strip().lower() if side else None
+        if side_l in (None, "buy") and sym in {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}:
+            return True
+        if side_l in (None, "sell") and sym in {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}:
+            return True
+        for po in portfolio.pending_orders or ():
+            if po.status not in ("open", "partial"):
+                continue
+            if po.symbol.strip().upper() != sym:
+                continue
+            if side_l is None or po.side.strip().lower() == side_l:
+                return True
+        return False
 
     @abstractmethod
     def generate_signals(

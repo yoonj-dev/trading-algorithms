@@ -135,6 +135,29 @@ def get_leverage_factor(symbol: str) -> float:
     return float(meta["leverage"]) if meta else 1.0
 
 
+# Canonical underlying exposure groups to prevent duplicate ETF allocation (e.g. SPY+VOO or QQQ+QQQM)
+ETF_UNDERLYING_GROUP_MAP: dict[str, str] = {
+    "SPY": "SP500", "IVV": "SP500", "VOO": "SP500", "SPLG": "SP500", "UPRO": "SP500", "SSO": "SP500",
+    "QQQ": "NASDAQ100", "QQQM": "NASDAQ100", "TQQQ": "NASDAQ100", "QLD": "NASDAQ100",
+    "SMH": "SEMICONDUCTORS", "SOXX": "SEMICONDUCTORS", "SOXL": "SEMICONDUCTORS",
+    "XLK": "US_TECH", "VGT": "US_TECH", "TECL": "US_TECH",
+    "IWM": "RUSSELL2000", "VTWO": "RUSSELL2000", "TNA": "RUSSELL2000",
+    "DIA": "DOW30",
+    "VTI": "US_TOTAL_MARKET", "ITOT": "US_TOTAL_MARKET", "SCHB": "US_TOTAL_MARKET",
+    "SCHD": "US_DIVIDEND", "VYM": "US_DIVIDEND", "DGRO": "US_DIVIDEND", "VIG": "US_DIVIDEND",
+    "TLT": "LONG_TREASURY", "VGLT": "LONG_TREASURY", "SPTL": "LONG_TREASURY",
+    "IEF": "INTERM_TREASURY", "VGIT": "INTERM_TREASURY",
+    "SGOV": "TBILL_CASH", "BIL": "TBILL_CASH", "SHV": "TBILL_CASH", "SHY": "SHORT_TREASURY",
+    "GLD": "GOLD", "IAU": "GOLD", "GLDM": "GOLD",
+}
+
+
+def get_underlying_group(symbol: str) -> str:
+    """Return canonical underlying asset group for an ETF (or the symbol itself if unique)."""
+    sym = symbol.strip().upper()
+    return ETF_UNDERLYING_GROUP_MAP.get(sym, sym)
+
+
 def compute_avg_dollar_volume(bars: list[OHLCVBar] | None, lookback: int = 20) -> float | None:
     """Compute average daily dollar volume (close * volume) over trailing bars."""
     if not bars:

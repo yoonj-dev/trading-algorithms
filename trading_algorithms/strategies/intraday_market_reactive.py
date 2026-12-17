@@ -472,8 +472,12 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         # 2) ENTRY GATES
         if not bool(params.get("enabled", True)):
             return sell_intents
+        if not self.session_allows_entry(context):
+            return sell_intents
         total_equity = float(portfolio.total_equity_usd)
-        if total_equity <= 0 or not regime.allow_new_entries:
+        allocated_equity = self.strategy_allocated_equity(portfolio)
+        alloc_scale = (allocated_equity / total_equity) if total_equity > 0 else 0.0
+        if total_equity <= 0 or allocated_equity <= 0 or not regime.allow_new_entries:
             return sell_intents
 
         acct = portfolio.account_risk
@@ -800,10 +804,10 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     entry_price=price,
                     stop_price=float(cand["stop_loss"]),
                     portfolio=portfolio,
-                    available_buying_power=projected_bp,
-                    regime_size_multiplier=regime.size_multiplier,
+                    available_buying_power=min(projected_bp, allocated_equity),
+                    regime_size_multiplier=regime.size_multiplier * alloc_scale,
                     risk_per_trade_pct=rpt_pct,
-                    max_single_position_pct=float(params.get("max_single_position_pct", 0.18)),
+                    max_single_position_pct=float(params.get("max_single_position_pct", 0.18)) * alloc_scale,
                     max_sector_exposure_pct=float(params.get("max_sector_exposure_pct", 0.35)),
                     max_sub_industry_exposure_pct=float(params.get("max_sub_industry_exposure_pct", 0.25)),
                     max_gross_exposure_pct=float(params.get("max_gross_exposure_pct", 0.95)),
@@ -823,9 +827,9 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     "capped_by": sized.capped_by,
                 }
             else:
-                alloc_usd = min(total_equity * eff_pos_pct, projected_bp)
+                alloc_usd = min(allocated_equity * eff_pos_pct, projected_bp)
                 qty = float(math.floor(alloc_usd / (price * (1.0 + buffer_rate))))
-                target_weight = eff_pos_pct
+                target_weight = eff_pos_pct * alloc_scale
                 sizing_meta = {"sizing_mode": "fixed_weight"}
 
             if qty < 1.0 or (qty * price) < min_order_usd:

@@ -1,12 +1,13 @@
-# Handoff: Trading Algorithms v3.1
+# Handoff: Trading Algorithms v3.1 (Multi-Strategy)
 
 ## Completed (2026-12-17)
-- **P0 Safety**: Removed `effective_strict_live` bypass in `live`/`paper` (`execution_mode` explicit); enforced strict position ownership in `live`/`paper`; removed `raw_pool` liquidity fallback; prevented partial-exchange vs consolidated ADV mixing (`LiveQuote.volume_scope`); added `PendingOrder` partial/open buy accounting; added cash-flow-adjusted `AccountRiskState.compute_daily_pnl_pct()`.
-- **P1 Portfolio Risk & Leveraged ETF**: Added `portfolio_risk.py` (`PortfolioRiskSnapshot`, `PortfolioCoordinator` with shared open stop-loss risk cap, sub-industry & leverage-adjusted exposure caps, and `enabled=False` exits-only preservation); extended `sizing.py`; added `LEVERAGED_ETF_META` (2x/3x), pending leveraged buy inclusion, `exit_stage: "signal_emitted"`, and `QUOTE_FAILURE_HOLDING_EXPOSED` risk alert; upgraded `apply_regime_hysteresis` with distinct timestamps + elapsed time; added net cost-adjusted RRR while preserving `40/20/25/15` weights.
-- **P1 Config Schema**: Added `config_schema.py` (`SCHEMA_VERSION="3.1.0"`, 11 policy categories + immutable safety guards + SHA-256 `config_hash` + `export_config_schema()`).
-- **P2 Verification**: Labeled `evaluation.py` as `synthetic_stress_test` with `cash_baseline` & `v3_1_full`; added `event_backtest.py` (1m/5m intraday bar next-bar execution, bidirectional spread/slippage/fees, partial fills, exit-failure retries).
-- **Tests**: `pytest -v` -> **32 passed (0.63s)**.
+- **Common Multi-Strategy**: Unified `BaseStrategy` guards (`is_owned_by_strategy`, `strategy_allocated_equity`, `effective_buying_power`, `account_risk_allows_entry`, `session_allows_entry`, `has_pending_order_for`); upgraded `PortfolioCoordinator` with per-strategy capital allocation & risk budget, same-symbol BUY/SELL conflict resolution, cross-strategy duplicate-buy & foreign-ownership guards, pairwise correlation concentration cap (`compute_return_correlation`), and `coordinate_with_report()`. Expanded `config_schema.py` (`STRATEGY_FIELD_SPECS` for all 5 strategies + `validate_multi_strategy_config`).
+- **Intraday Market Reactive**: Retained v3.1 P0/P1 safety + leveraged ETF 12.5% target / 15% cap, added allocated-equity scaling & session entry gate.
+- **On Tap Quant Picks**: Strict ownership in live/paper, non-widening stop-loss anchored to `initial_stop_loss`/`fallback_sl`, net cost-adjusted live RRR (`cost_bps`), allocated-equity sizing, no unsettled sell proceeds.
+- **Swing Trend Following**: Bounded ATR stop-loss & monotonic trailing stop (never lowered by ATR spikes), volume + close-location false-breakout filter, strict ownership, allocated-equity sizing.
+- **ETF Dual Momentum**: Annualized total-return momentum with `min_history_bars=63` comparability, `etf_api` freshness check, `get_underlying_group` dedup (`max_per_underlying_group=1`), separate mid-period `emergency_risk_reduction`, strict ownership, no unsettled sell proceeds.
+- **Target Rebalance**: Strict ownership (never sells foreign/manual holdings), target weight sum validation, allocated-capital basis, cost-aware drift threshold, pending-order dedup, no unsettled sell proceeds, wholesale `targets` override in `merge_params`.
+- **Verification**: Added `run_multi_strategy_evaluation()` (all 5 strategies individually + combined coordinated portfolio, inter-strategy correlation matrix, portfolio attribution, Alpha on Tap bonus ablation, synthetic vs historical labeling). `pytest -v` -> **40 passed (0.75s)**.
 
-## Executor Integration Notes (Next)
-- Wire broker executor to populate `MarketContext.execution_mode="live"`, `PortfolioState.pending_orders`, `AccountRiskState.prev_day_equity_usd`/`net_cash_flow_usd`, and handle `context.risk_alerts` (`QUOTE_FAILURE_HOLDING_EXPOSED`).
-- Run real 1m/5m historical OOS evaluation via `event_backtest.py` before claiming live performance improvement.
+## Next
+- Run real historical 1m/5m OOS backtest via `event_backtest.py` and `run_multi_strategy_evaluation(dataset=...)` before claiming live performance gains.

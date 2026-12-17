@@ -1,18 +1,56 @@
-"""v3.1 Portfolio-Level Risk Budget, Concentration & Multi-Strategy Coordinator."""
+"""v3.1 Portfolio-Level Risk Budget, Concentration, Correlation & Multi-Strategy Coordinator."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
-from trading_algorithms.strategies.base import BaseStrategy
+from trading_algorithms.strategies.base import BaseStrategy, bars_up_to
 from trading_algorithms.universe import (
     get_gics_sector,
     get_leverage_factor,
     get_sub_industry,
     is_leveraged_etf,
 )
+
+
+def compute_return_correlation(
+    bars_a: list[OHLCVBar] | None,
+    bars_b: list[OHLCVBar] | None,
+    as_of: str,
+    lookback: int = 30,
+) -> float | None:
+    """Compute Pearson correlation of trailing daily close-to-close returns between two symbols."""
+    ha = bars_up_to(bars_a, as_of)
+    hb = bars_up_to(bars_b, as_of)
+    if len(ha) < 6 or len(hb) < 6:
+        return None
+    map_a = {b.date[:10]: b.close for b in ha if b.close > 0}
+    map_b = {b.date[:10]: b.close for b in hb if b.close > 0}
+    common = sorted(set(map_a.keys()) & set(map_b.keys()))
+    if len(common) < 6:
+        return None
+    common = common[-(lookback + 1):]
+    ra: list[float] = []
+    rb: list[float] = []
+    for i in range(1, len(common)):
+        d0, d1 = common[i - 1], common[i]
+        ra.append((map_a[d1] / map_a[d0]) - 1.0)
+        rb.append((map_b[d1] / map_b[d0]) - 1.0)
+    n = len(ra)
+    if n < 5:
+        return None
+    mean_a = sum(ra) / n
+    mean_b = sum(rb) / n
+    cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(ra, rb))
+    var_a = sum((x - mean_a) ** 2 for x in ra)
+    var_b = sum((y - mean_b) ** 2 for y in rb)
+    denom = math.sqrt(var_a * var_b)
+    if denom <= 1e-12:
+        return None
+    return max(-1.0, min(1.0, cov / denom))
 
 
 @dataclass(slots=True)
@@ -26,6 +64,8 @@ class PortfolioRiskSnapshot:
     leveraged_exposure_pct: float
     sector_exposure_usd: dict[str, float] = field(default_factory=dict)
     sub_industry_exposure_usd: dict[str, float] = field(default_factory=dict)
+    strategy_exposure_usd: dict[str, float] = field(default_factory=dict)
+    strategy_open_risk_usd: dict[str, float] = field(default_factory=dict)
 
 
 def compute_portfolio_risk_snapshot(
@@ -33,7 +73,7 @@ def compute_portfolio_risk_snapshot(
     *,
     default_stop_pct: float = 3.5,
 ) -> PortfolioRiskSnapshot:
-    """Compute account-wide open stop-loss risk and leverage-adjusted sector/sub-industry exposures.
+    """Compute account-wide open stop-loss risk and leverage-adjusted sector/sub-industry/strategy exposures.
 
     Includes both held positions and open/partial pending buy orders.
     """
@@ -44,6 +84,8 @@ def compute_portfolio_risk_snapshot(
     lev_usd = 0.0
     sector_map: dict[str, float] = {}
     sub_map: dict[str, float] = {}
+    strat_exp: dict[str, float] = {}
+    strat_risk: dict[str, float] = {}
 
     for sym, pos in portfolio.positions.items():
         if float(pos.qty) <= 0:
@@ -66,9 +108,16 @@ def compute_portfolio_risk_snapshot(
         ref_px = float(pos.current_price or pos.avg_price or 0.0)
         stop_px = pos.initial_stop_loss
         if stop_px is not None and stop_px > 0 and ref_px > stop_px:
-            open_risk += float(pos.qty) * (ref_px - float(stop_px))
+            pos_risk = float(pos.qty) * (ref_px - float(stop_px))
         elif ref_px > 0:
-            open_risk += mv * (default_stop_pct / 100.0) * lev
+            pos_risk = mv * (default_stop_pct / 100.0) * lev
+        else:
+            pos_risk = 0.0
+        open_risk += pos_risk
+
+        owner = str(pos.owner_strategy_id or "unassigned").strip() or "unassigned"
+        strat_exp[owner] = strat_exp.get(owner, 0.0) + mv
+        strat_risk[owner] = strat_risk.get(owner, 0.0) + pos_risk
 
     for order in portfolio.pending_orders:
         if order.side.strip().lower() != "buy" or order.status not in ("open", "partial"):
@@ -93,9 +142,14 @@ def compute_portfolio_risk_snapshot(
             sub_map[sub] = sub_map.get(sub, 0.0) + eff_val
 
         if order.stop_loss is not None and order.stop_loss > 0 and order.limit_price > order.stop_loss:
-            open_risk += rem_qty * (order.limit_price - order.stop_loss)
+            ord_risk = rem_qty * (order.limit_price - order.stop_loss)
         else:
-            open_risk += rem_val * (default_stop_pct / 100.0) * lev
+            ord_risk = rem_val * (default_stop_pct / 100.0) * lev
+        open_risk += ord_risk
+
+        owner = str(order.owner_strategy_id or "unassigned").strip() or "unassigned"
+        strat_exp[owner] = strat_exp.get(owner, 0.0) + rem_val
+        strat_risk[owner] = strat_risk.get(owner, 0.0) + ord_risk
 
     open_risk_pct = (open_risk / equity) * 100.0 if equity > 0 else 0.0
     lev_pct = (lev_usd / equity) * 100.0 if equity > 0 else 0.0
@@ -109,6 +163,8 @@ def compute_portfolio_risk_snapshot(
         leveraged_exposure_pct=round(lev_pct, 4),
         sector_exposure_usd={k: round(v, 4) for k, v in sector_map.items()},
         sub_industry_exposure_usd={k: round(v, 4) for k, v in sub_map.items()},
+        strategy_exposure_usd={k: round(v, 4) for k, v in strat_exp.items()},
+        strategy_open_risk_usd={k: round(v, 4) for k, v in strat_risk.items()},
     )
 
 
@@ -118,14 +174,27 @@ class StrategySlot:
     enabled: bool = True
     priority: int = 10
     capital_allocation_pct: float = 1.0
+    risk_budget_pct: float | None = None  # optional per-strategy open stop-loss risk cap (% of account equity)
+
+
+@dataclass(slots=True)
+class CoordinationReport:
+    accepted_sells: list[OrderIntent] = field(default_factory=list)
+    accepted_buys: list[OrderIntent] = field(default_factory=list)
+    rejected_intents: list[dict[str, Any]] = field(default_factory=list)
+    conflicts_resolved: list[dict[str, Any]] = field(default_factory=list)
 
 
 class PortfolioCoordinator:
     """Coordinates multiple strategies sharing one account's buying power and open risk budget.
 
-    When a strategy has `enabled=False`, new BUY entries are blocked while risk-reducing SELL
-    exits on its owned positions are still permitted (never abandoning risk management or
-    arbitrarily liquidating holdings).
+    Guarantees:
+      - Independent strategy activation (`enabled=False` blocks new BUYs while preserving risk-reducing SELLs).
+      - Per-strategy capital allocation (`capital_allocation_pct`) and optional per-strategy risk budget (`risk_budget_pct`).
+      - Deterministic same-symbol conflict resolution: risk-reducing SELLs take precedence over BUYs;
+        no two strategies can emit duplicate BUYs on the same symbol or overwrite another strategy's holding.
+      - Account-wide open stop-loss risk cap, gross exposure cap, leverage-adjusted sector/sub-industry caps,
+        optional correlation concentration cap, and leveraged ETF 15% cap.
     """
 
     def __init__(
@@ -137,21 +206,29 @@ class PortfolioCoordinator:
         max_sector_exposure_pct: float = 0.35,
         max_sub_industry_exposure_pct: float = 0.25,
         max_leveraged_exposure_pct: float = 0.15,
+        max_correlated_exposure_pct: float | None = None,
+        correlation_threshold: float = 0.80,
+        correlation_lookback_days: int = 30,
     ) -> None:
-        self.slots = sorted(slots, key=lambda s: s.priority)
+        self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
         self.max_gross_exposure_pct = float(max_gross_exposure_pct)
         self.max_sector_exposure_pct = float(max_sector_exposure_pct)
         self.max_sub_industry_exposure_pct = float(max_sub_industry_exposure_pct)
         self.max_leveraged_exposure_pct = float(max_leveraged_exposure_pct)
+        self.max_correlated_exposure_pct = (
+            float(max_correlated_exposure_pct) if max_correlated_exposure_pct is not None else None
+        )
+        self.correlation_threshold = float(correlation_threshold)
+        self.correlation_lookback_days = max(10, int(correlation_lookback_days))
 
-    def generate_coordinated_signals(
+    def coordinate_with_report(
         self,
         as_of: str,
         market_data: dict[str, list[OHLCVBar]],
         portfolio: PortfolioState,
         context: MarketContext | None = None,
-    ) -> list[OrderIntent]:
+    ) -> tuple[list[OrderIntent], CoordinationReport]:
         snap = compute_portfolio_risk_snapshot(portfolio)
         equity = snap.total_equity_usd
         max_open_risk_usd = equity * (self.max_portfolio_open_risk_pct / 100.0)
@@ -162,58 +239,182 @@ class PortfolioCoordinator:
 
         sec_used = dict(snap.sector_exposure_usd)
         sub_used = dict(snap.sub_industry_exposure_usd)
+        strat_exp_used = dict(snap.strategy_exposure_usd)
+        strat_risk_used = dict(snap.strategy_open_risk_usd)
 
-        sells: list[OrderIntent] = []
-        buys: list[OrderIntent] = []
+        # Track active leverage-adjusted exposure per symbol for correlation concentration checks
+        sym_eff_exposure: dict[str, float] = {}
+        for s, pos in portfolio.positions.items():
+            if float(pos.qty) > 0:
+                su = s.strip().upper()
+                sym_eff_exposure[su] = sym_eff_exposure.get(su, 0.0) + max(0.0, float(pos.market_value_usd)) * get_leverage_factor(su)
+        for po in portfolio.pending_orders or ():
+            if po.side.strip().lower() == "buy" and po.status in ("open", "partial") and po.remaining_notional_usd > 0:
+                su = po.symbol.strip().upper()
+                sym_eff_exposure[su] = sym_eff_exposure.get(su, 0.0) + po.remaining_notional_usd * get_leverage_factor(su)
+
+        # Pass 1: collect all intents per slot (temporarily applying slot.capital_allocation_pct)
+        raw_sells: list[tuple[StrategySlot, OrderIntent]] = []
+        raw_buys: list[tuple[StrategySlot, OrderIntent]] = []
+        report = CoordinationReport()
 
         for slot in self.slots:
-            raw_intents = slot.strategy.generate_signals(as_of, market_data, portfolio, context=context)
+            prev_had_alloc = "capital_allocation_pct" in slot.strategy.params
+            prev_alloc = slot.strategy.params.get("capital_allocation_pct")
+            slot.strategy.params["capital_allocation_pct"] = max(0.0, min(1.0, float(slot.capital_allocation_pct)))
+            try:
+                raw_intents = slot.strategy.generate_signals(as_of, market_data, portfolio, context=context)
+            finally:
+                if prev_had_alloc:
+                    slot.strategy.params["capital_allocation_pct"] = prev_alloc
+                else:
+                    slot.strategy.params.pop("capital_allocation_pct", None)
+
             for intent in raw_intents:
                 if intent.side.strip().lower() == "sell":
-                    # Risk-reducing exits are ALWAYS allowed even when strategy is disabled
-                    sells.append(intent)
-                    continue
+                    raw_sells.append((slot, intent))
+                else:
+                    raw_buys.append((slot, intent))
 
-                if not slot.enabled:
-                    continue
-
-                sym = intent.symbol.strip().upper()
-                px = float(intent.limit_price or 0.0)
-                notional = float(intent.qty) * px
-                if notional <= 0 or notional > rem_bp or notional > rem_gross_usd:
-                    continue
-
-                lev = get_leverage_factor(sym)
-                eff_notional = notional * lev
-                if is_leveraged_etf(sym) and notional > rem_lev_usd:
-                    continue
-
-                sec = get_gics_sector(sym)
-                if sec and (sec_used.get(sec, 0.0) + eff_notional) > equity * self.max_sector_exposure_pct:
-                    continue
-
-                sub = get_sub_industry(sym)
-                if sub and (sub_used.get(sub, 0.0) + eff_notional) > equity * self.max_sub_industry_exposure_pct:
-                    continue
-
-                sl = intent.indicators.get("stop_loss")
-                est_risk = (
-                    float(intent.qty) * max(0.0, px - float(sl))
-                    if (sl is not None and float(sl) > 0 and px > float(sl))
-                    else notional * 0.035 * lev
+        # Pass 2: accept risk-reducing SELLs first (deduplicate same-symbol sells by priority)
+        sold_symbols: set[str] = set()
+        for slot, intent in raw_sells:
+            sym = intent.symbol.strip().upper()
+            if sym in sold_symbols:
+                report.conflicts_resolved.append(
+                    {"symbol": sym, "strategy_id": intent.strategy_id, "side": "sell", "reason": "DUPLICATE_SELL"}
                 )
-                if est_risk > rem_open_risk_usd + 1e-6:
+                continue
+            sold_symbols.add(sym)
+            report.accepted_sells.append(intent)
+
+        # Pass 3: evaluate BUYs in priority order with conflict, ownership, per-strategy & account-wide caps
+        bought_symbols: set[str] = set()
+        for slot, intent in raw_buys:
+            sid = intent.strategy_id
+            sym = intent.symbol.strip().upper()
+            if not slot.enabled:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_DISABLED"})
+                continue
+
+            if sym in sold_symbols:
+                report.conflicts_resolved.append(
+                    {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": "CONFLICT_WITH_SELL_SIGNAL"}
+                )
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "CONFLICT_WITH_SELL_SIGNAL"})
+                continue
+
+            if sym in bought_symbols:
+                report.conflicts_resolved.append(
+                    {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": "DUPLICATE_CROSS_STRATEGY_BUY"}
+                )
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_CROSS_STRATEGY_BUY"})
+                continue
+
+            # Prevent buying a symbol already owned by a different strategy
+            existing_pos = portfolio.positions.get(sym)
+            if (
+                existing_pos is not None
+                and float(existing_pos.qty) > 0
+                and existing_pos.owner_strategy_id
+                and str(existing_pos.owner_strategy_id).strip() != sid
+            ):
+                report.conflicts_resolved.append(
+                    {
+                        "symbol": sym,
+                        "strategy_id": sid,
+                        "side": "buy",
+                        "reason": f"OWNED_BY_OTHER_STRATEGY:{existing_pos.owner_strategy_id}",
+                    }
+                )
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OWNED_BY_OTHER_STRATEGY"})
+                continue
+
+            px = float(intent.limit_price or 0.0)
+            notional = float(intent.qty) * px
+            if notional <= 0 or notional > rem_bp or notional > rem_gross_usd:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "BP_OR_GROSS_CAP"})
+                continue
+
+            # Per-strategy capital allocation cap
+            slot_cap_usd = equity * max(0.0, min(1.0, float(slot.capital_allocation_pct)))
+            if equity > 0 and (strat_exp_used.get(sid, 0.0) + notional) > slot_cap_usd + 1e-6:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_CAPITAL_CAP"})
+                continue
+
+            lev = get_leverage_factor(sym)
+            eff_notional = notional * lev
+            if is_leveraged_etf(sym) and notional > rem_lev_usd + 1e-6:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "LEVERAGED_ETF_CAP"})
+                continue
+
+            sec = get_gics_sector(sym)
+            if sec and equity > 0 and (sec_used.get(sec, 0.0) + eff_notional) > equity * self.max_sector_exposure_pct + 1e-6:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SECTOR_CONCENTRATION_CAP"})
+                continue
+
+            sub = get_sub_industry(sym)
+            if sub and equity > 0 and (sub_used.get(sub, 0.0) + eff_notional) > equity * self.max_sub_industry_exposure_pct + 1e-6:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SUB_INDUSTRY_CONCENTRATION_CAP"})
+                continue
+
+            # Pairwise return correlation concentration cap
+            if self.max_correlated_exposure_pct is not None and equity > 0 and sym in market_data:
+                corr_cluster_usd = eff_notional
+                for other_sym, other_eff_usd in sym_eff_exposure.items():
+                    if other_sym == sym or other_eff_usd <= 0:
+                        continue
+                    corr = compute_return_correlation(
+                        market_data.get(sym),
+                        market_data.get(other_sym),
+                        as_of,
+                        lookback=self.correlation_lookback_days,
+                    )
+                    if corr is not None and corr >= self.correlation_threshold:
+                        corr_cluster_usd += other_eff_usd
+                if corr_cluster_usd > equity * self.max_correlated_exposure_pct + 1e-6:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "CORRELATION_CONCENTRATION_CAP"})
                     continue
 
-                buys.append(intent)
-                rem_bp = max(0.0, rem_bp - notional)
-                rem_gross_usd = max(0.0, rem_gross_usd - notional)
-                rem_open_risk_usd = max(0.0, rem_open_risk_usd - est_risk)
-                if is_leveraged_etf(sym):
-                    rem_lev_usd = max(0.0, rem_lev_usd - notional)
-                if sec:
-                    sec_used[sec] = sec_used.get(sec, 0.0) + eff_notional
-                if sub:
-                    sub_used[sub] = sub_used.get(sub, 0.0) + eff_notional
+            sl = intent.indicators.get("stop_loss")
+            est_risk = (
+                float(intent.qty) * max(0.0, px - float(sl))
+                if (sl is not None and float(sl) > 0 and px > float(sl))
+                else notional * 0.035 * lev
+            )
+            if est_risk > rem_open_risk_usd + 1e-6:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "PORTFOLIO_OPEN_RISK_CAP"})
+                continue
 
-        return sells + buys
+            if slot.risk_budget_pct is not None and equity > 0:
+                slot_max_risk_usd = equity * (float(slot.risk_budget_pct) / 100.0)
+                if (strat_risk_used.get(sid, 0.0) + est_risk) > slot_max_risk_usd + 1e-6:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_RISK_BUDGET_CAP"})
+                    continue
+
+            report.accepted_buys.append(intent)
+            bought_symbols.add(sym)
+            rem_bp = max(0.0, rem_bp - notional)
+            rem_gross_usd = max(0.0, rem_gross_usd - notional)
+            rem_open_risk_usd = max(0.0, rem_open_risk_usd - est_risk)
+            strat_exp_used[sid] = strat_exp_used.get(sid, 0.0) + notional
+            strat_risk_used[sid] = strat_risk_used.get(sid, 0.0) + est_risk
+            sym_eff_exposure[sym] = sym_eff_exposure.get(sym, 0.0) + eff_notional
+            if is_leveraged_etf(sym):
+                rem_lev_usd = max(0.0, rem_lev_usd - notional)
+            if sec:
+                sec_used[sec] = sec_used.get(sec, 0.0) + eff_notional
+            if sub:
+                sub_used[sub] = sub_used.get(sub, 0.0) + eff_notional
+
+        return report.accepted_sells + report.accepted_buys, report
+
+    def generate_coordinated_signals(
+        self,
+        as_of: str,
+        market_data: dict[str, list[OHLCVBar]],
+        portfolio: PortfolioState,
+        context: MarketContext | None = None,
+    ) -> list[OrderIntent]:
+        intents, _report = self.coordinate_with_report(as_of, market_data, portfolio, context=context)
+        return intents

@@ -678,3 +678,147 @@ def run_full_v2_vs_v3_evaluation(
         "regimes": by_regime,
         "ablation_sharp_reversal": ablation,
     }
+
+
+def _daily_returns_from_curve(curve: list[dict[str, Any]]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    prev_eq: float | None = None
+    for pt in curve:
+        d = str(pt.get("date") or "")[:10]
+        eq = float(pt.get("equity_usd") or 0.0)
+        if prev_eq is not None and prev_eq > 0 and d:
+            out[d] = (eq / prev_eq) - 1.0
+        prev_eq = eq
+    return out
+
+
+def _pearson_corr(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 3:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    denom = math.sqrt(vx * vy)
+    if denom <= 1e-12:
+        return 0.0
+    return round(max(-1.0, min(1.0, cov / denom)), 4)
+
+
+class _CoordinatedPortfolioStrategy(BaseStrategy):
+    """Adapter wrapping `PortfolioCoordinator` as a `BaseStrategy` for unified backtesting."""
+
+    strategy_id = "multi_strategy_coordinated"
+    display_name = "Multi-Strategy Coordinated Portfolio"
+
+    def __init__(self, coordinator: Any) -> None:
+        super().__init__()
+        self._coordinator = coordinator
+
+    def generate_signals(
+        self,
+        as_of: str,
+        market_data: dict[str, list[OHLCVBar]],
+        portfolio: PortfolioState,
+        context: MarketContext | None = None,
+    ) -> list[OrderIntent]:
+        return self._coordinator.generate_coordinated_signals(as_of, market_data, portfolio, context=context)
+
+
+def run_multi_strategy_evaluation(
+    *,
+    dataset: RegimeDataset | None = None,
+    evaluation_kind: str | None = None,
+    n_days: int = 40,
+    warmup_days: int = 65,
+    seed: int = 42,
+    cost_config: BacktestConfig | None = None,
+) -> dict[str, Any]:
+    """Evaluate all 5 strategies individually and combined via PortfolioCoordinator.
+
+    Reports Return, MDD, Sharpe, Transaction Costs, Inter-Strategy Correlation Matrix,
+    Per-Strategy Portfolio Attribution, and Alpha on Tap auxiliary bonus ablation.
+    """
+    from trading_algorithms.portfolio_risk import PortfolioCoordinator, StrategySlot
+    from trading_algorithms.strategies.etf_dual_momentum import ETFDualMomentumStrategy
+    from trading_algorithms.strategies.ontap_quant_picks import OnTapQuantPicksStrategy
+    from trading_algorithms.strategies.swing_trend_following import SwingTrendFollowingStrategy
+    from trading_algorithms.strategies.target_rebalance import TargetRebalanceStrategy
+
+    is_synthetic = dataset is None
+    ds = dataset if dataset is not None else generate_multi_regime_dataset("uptrend", n_days=n_days, warmup_days=warmup_days, seed=seed)
+    start_idx = warmup_days if is_synthetic else min(warmup_days, max(1, len(ds.dates) // 3))
+    cfg = cost_config or BacktestConfig(initial_capital_usd=10000.0, fee_bps=4.0, spread_bps=4.0, slippage_bps=3.0)
+
+    slots_spec: list[tuple[BaseStrategy, float, int, float]] = [
+        (IntradayMarketReactiveStrategy(), 0.35, 10, 1.5),
+        (OnTapQuantPicksStrategy(), 0.25, 20, 1.2),
+        (SwingTrendFollowingStrategy(), 0.20, 30, 1.0),
+        (ETFDualMomentumStrategy(), 0.15, 40, 0.8),
+        (TargetRebalanceStrategy(params={"targets": {"SPY": 0.50, "QQQ": 0.50}}), 0.05, 50, 0.5),
+    ]
+
+    individual_results: dict[str, BacktestResult] = {}
+    individual_summary: dict[str, Any] = {}
+    daily_rets_by_strat: dict[str, dict[str, float]] = {}
+
+    for strat, _alloc, _prio, _rb in slots_spec:
+        res = run_strategy_backtest(strat, ds, config=cfg, start_idx=start_idx)
+        individual_results[strat.strategy_id] = res
+        individual_summary[strat.strategy_id] = _summarize_res(res)
+        daily_rets_by_strat[strat.strategy_id] = _daily_returns_from_curve(res.daily_equity_curve)
+
+    # Combined multi-strategy portfolio via PortfolioCoordinator
+    coord_slots = [
+        StrategySlot(
+            strategy=type(strat)(params=dict(strat.params)),
+            enabled=True,
+            priority=prio,
+            capital_allocation_pct=alloc,
+            risk_budget_pct=rb,
+        )
+        for strat, alloc, prio, rb in slots_spec
+    ]
+    coordinator = PortfolioCoordinator(coord_slots, max_portfolio_open_risk_pct=4.0, max_leveraged_exposure_pct=0.15)
+    combined_res = run_strategy_backtest(_CoordinatedPortfolioStrategy(coordinator), ds, config=cfg, start_idx=start_idx)
+
+    # Inter-strategy daily return correlation matrix
+    sids = [s.strategy_id for s, *_ in slots_spec]
+    corr_matrix: dict[str, dict[str, float | None]] = {}
+    for a in sids:
+        corr_matrix[a] = {}
+        ra_map = daily_rets_by_strat[a]
+        for b in sids:
+            if a == b:
+                corr_matrix[a][b] = 1.0
+                continue
+            rb_map = daily_rets_by_strat[b]
+            common_d = sorted(set(ra_map.keys()) & set(rb_map.keys()))
+            corr_matrix[a][b] = _pearson_corr([ra_map[d] for d in common_d], [rb_map[d] for d in common_d])
+
+    # Alpha on Tap auxiliary bonus ablation (OnTapQuantPicks with vs without smart_money bonus)
+    sm_on = run_strategy_backtest(OnTapQuantPicksStrategy(params={"use_smart_money_bonus": True}), ds, config=cfg, start_idx=start_idx)
+    sm_off = run_strategy_backtest(OnTapQuantPicksStrategy(params={"use_smart_money_bonus": False}), ds, config=cfg, start_idx=start_idx)
+
+    return {
+        "evaluation_kind": evaluation_kind or ("synthetic_stress_test" if is_synthetic else "historical_market_backtest"),
+        "individual_strategies": individual_summary,
+        "combined_portfolio": {
+            **_summarize_res(combined_res),
+            "strategy_attribution": dict(combined_res.strategy_attribution),
+        },
+        "strategy_correlation_matrix": corr_matrix,
+        "alpha_on_tap_ablation": {
+            "with_smart_money_bonus": _summarize_res(sm_on),
+            "without_smart_money_bonus": _summarize_res(sm_off),
+            "delta_return_pct": round(sm_on.total_return_pct - sm_off.total_return_pct, 4),
+            "delta_sharpe": round(sm_on.sharpe_ratio - sm_off.sharpe_ratio, 4),
+        },
+        "benchmarks": {
+            "cash_baseline": {"return_pct": 0.0, "mdd_pct": 0.0, "sharpe": 0.0},
+            "spy_bh": benchmark_buy_and_hold(ds, "SPY", start_idx=start_idx),
+            "qqq_bh": benchmark_buy_and_hold(ds, "QQQ", start_idx=start_idx),
+        },
+    }

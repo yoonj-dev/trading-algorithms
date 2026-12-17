@@ -85,6 +85,7 @@ POLICY_FIELD_SPECS: tuple[ConfigFieldSpec, ...] = (
     # 2. Capital allocation & priority
     ConfigFieldSpec("capital_allocation_pct", 1.0, "float", "ratio", "Share of account equity allocated to this strategy.", "allocation", 0.05, 1.0),
     ConfigFieldSpec("priority", 10, "int", "rank", "Execution priority when sharing account risk budget (lower runs first).", "allocation", 1, 100),
+    ConfigFieldSpec("risk_budget_pct", 2.0, "float", "pct", "Per-strategy open stop-loss risk budget (% of account equity).", "allocation", 0.25, 10.0),
     # 3. Leveraged ETF target & max weight (10-15% user policy)
     ConfigFieldSpec("enable_leveraged_intraday_sleeve", False, "bool", "flag", "Enable dedicated intraday-only 2x/3x leveraged ETF sleeve.", "leveraged_etf"),
     ConfigFieldSpec("leveraged_sleeve_target_pct", 0.125, "float", "ratio", "Target leveraged ETF sleeve weight (10-15% of net equity; cash allowed when unfavorable).", "leveraged_etf", 0.05, 0.15),
@@ -202,10 +203,98 @@ def validate_strategy_config(
     )
 
 
+STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
+    "intraday_market_reactive": (
+        ConfigFieldSpec("enabled", True, "bool", "flag", "Enable new entries for Intraday Market Reactive.", "activation"),
+        ConfigFieldSpec("priority", 10, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100),
+        ConfigFieldSpec("capital_allocation_pct", 0.35, "float", "ratio", "Share of account equity allocated to Intraday Market Reactive.", "allocation", 0.05, 1.0),
+        ConfigFieldSpec("risk_budget_pct", 1.5, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0),
+        ConfigFieldSpec("enable_leveraged_intraday_sleeve", True, "bool", "flag", "Enable 2x/3x leveraged ETF intraday sleeve.", "leveraged_etf"),
+        ConfigFieldSpec("leveraged_sleeve_target_pct", 0.125, "float", "ratio", "Leveraged ETF target weight (10-15% policy).", "leveraged_etf", 0.05, 0.15),
+        ConfigFieldSpec("max_leveraged_exposure_pct", 0.15, "float", "ratio", "Hard maximum leveraged ETF exposure including pending buys.", "leveraged_etf", 0.05, 0.20),
+    ),
+    "ontap_quant_picks": (
+        ConfigFieldSpec("enabled", True, "bool", "flag", "Enable new entries for On Tap Quant Picks.", "activation"),
+        ConfigFieldSpec("priority", 20, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100),
+        ConfigFieldSpec("capital_allocation_pct", 0.25, "float", "ratio", "Share of account equity allocated to On Tap Quant Picks.", "allocation", 0.05, 1.0),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0),
+        ConfigFieldSpec("min_quant_score", 85.0, "float", "score", "Minimum Stock on Tap quant score.", "selection", 50.0, 100.0),
+        ConfigFieldSpec("min_risk_reward", 1.2, "float", "ratio", "Minimum net cost-adjusted Risk/Reward ratio.", "selection", 0.8, 5.0),
+        ConfigFieldSpec("use_smart_money_bonus", True, "bool", "flag", "Apply capped Alpha on Tap smart-money auxiliary bonus.", "selection"),
+        ConfigFieldSpec("cost_bps", 18.0, "float", "bps", "Estimated round-trip transaction cost for net RRR check.", "costs", 0.0, 100.0),
+    ),
+    "swing_trend_following": (
+        ConfigFieldSpec("enabled", True, "bool", "flag", "Enable new entries for Swing Trend Following.", "activation"),
+        ConfigFieldSpec("priority", 30, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100),
+        ConfigFieldSpec("capital_allocation_pct", 0.20, "float", "ratio", "Share of account equity allocated to Swing Trend Following.", "allocation", 0.05, 1.0),
+        ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0),
+        ConfigFieldSpec("atr_stop_mult", 1.8, "float", "multiple", "ATR(14) multiplier for initial hard stop.", "exits", 0.5, 4.0),
+        ConfigFieldSpec("atr_trail_mult", 2.0, "float", "multiple", "ATR(14) multiplier for monotonic trailing stop.", "exits", 0.5, 4.0),
+        ConfigFieldSpec("min_breakout_volume_ratio", 1.15, "float", "multiple", "Minimum breakout bar volume / 20d avg volume.", "selection", 0.5, 5.0),
+        ConfigFieldSpec("min_breakout_close_loc", 0.60, "float", "ratio", "Minimum close location inside bar range [0..1] for breakout persistence.", "selection", 0.0, 1.0),
+    ),
+    "etf_dual_momentum": (
+        ConfigFieldSpec("enabled", True, "bool", "flag", "Enable new entries for ETF Dual Momentum.", "activation"),
+        ConfigFieldSpec("priority", 40, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100),
+        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Share of account equity allocated to ETF Dual Momentum.", "allocation", 0.05, 1.0),
+        ConfigFieldSpec("risk_budget_pct", 0.8, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0),
+        ConfigFieldSpec("top_n", 3, "int", "count", "Number of top-ranked ETFs to hold.", "positions", 1, 10),
+        ConfigFieldSpec("min_history_bars", 63, "int", "days", "Minimum trading bars required for ETF momentum comparability.", "selection", 20, 252),
+        ConfigFieldSpec("max_per_underlying_group", 1, "int", "count", "Maximum ETFs allowed from the same underlying index group.", "concentration", 1, 3),
+        ConfigFieldSpec("enable_emergency_risk_reduction", True, "bool", "flag", "Allow mid-period defensive exits during VIX/bear emergencies.", "exits"),
+    ),
+    "target_rebalance": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Target Rebalance.", "activation"),
+        ConfigFieldSpec("priority", 50, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Share of account equity allocated to Target Rebalance.", "allocation", 0.05, 1.0),
+        ConfigFieldSpec("risk_budget_pct", 0.5, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0),
+        ConfigFieldSpec("drift_threshold_pct", 5.0, "float", "pct", "Minimum weight drift (%p) to trigger rebalancing.", "rebalance", 0.5, 25.0),
+        ConfigFieldSpec("round_trip_cost_bps", 18.0, "float", "bps", "Estimated round-trip transaction cost for cost-aware drift threshold.", "costs", 0.0, 100.0),
+    ),
+}
+
+
+def validate_multi_strategy_config(
+    config_by_strategy: dict[str, dict[str, Any]],
+    *,
+    execution_mode: str = "live",
+) -> ValidationResult:
+    """Validate a 5-strategy portfolio configuration including cross-strategy allocation caps."""
+    errors: list[str] = []
+    resolved_all: dict[str, dict[str, Any]] = {}
+    enabled_alloc_sum = 0.0
+
+    for sid, raw_cfg in config_by_strategy.items():
+        res = validate_strategy_config(raw_cfg, execution_mode=execution_mode)
+        if not res.valid:
+            errors.extend(f"{sid}:{e}" for e in res.errors)
+        resolved_all[sid] = res.resolved_params
+        if res.resolved_params.get("enabled", True):
+            enabled_alloc_sum += float(res.resolved_params.get("capital_allocation_pct", 0.0))
+
+    if enabled_alloc_sum > 1.0 + 1e-6:
+        errors.append(
+            f"CROSS_STRATEGY:sum of enabled capital_allocation_pct ({enabled_alloc_sum:.4f}) exceeds 1.0"
+        )
+
+    canonical = json.dumps(resolved_all, sort_keys=True, default=str).encode("utf-8")
+    cfg_hash = hashlib.sha256(canonical).hexdigest()[:16]
+    return ValidationResult(
+        valid=len(errors) == 0,
+        errors=errors,
+        resolved_params=resolved_all,
+        config_hash=cfg_hash,
+    )
+
+
 def export_config_schema() -> dict[str, Any]:
     """Export centralized JSON-serializable schema for external management web UIs."""
     return {
         "schema_version": SCHEMA_VERSION,
         "safety_guards": [asdict(s) for s in SAFETY_GUARD_SPECS],
         "policy_fields": [asdict(s) for s in POLICY_FIELD_SPECS],
+        "strategies": {
+            sid: [asdict(s) for s in specs]
+            for sid, specs in STRATEGY_FIELD_SPECS.items()
+        },
     }

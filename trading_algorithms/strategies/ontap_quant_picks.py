@@ -58,16 +58,18 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         "max_feed_age_hours": 24.0,
         "max_quote_age_seconds": 180.0,
         "max_spread_bps": 40.0,
+        "cost_bps": 18.0,
+        "capital_allocation_pct": 1.0,
         "use_unsettled_sell_proceeds": False,
         "enforce_position_ownership": True,
     }
 
-    def _is_owned_by_strategy(self, owner_strategy_id: str | None) -> bool:
-        if not bool(self.params.get("enforce_position_ownership", True)):
-            return True
-        if owner_strategy_id is None or str(owner_strategy_id).strip() == "":
-            return True
-        return str(owner_strategy_id).strip() == self.strategy_id
+    def _is_owned_by_strategy(
+        self,
+        owner_strategy_id: str | None,
+        context: MarketContext | None = None,
+    ) -> bool:
+        return self.is_owned_by_strategy(owner_strategy_id, context=context)
 
     @staticmethod
     def _collect_qualifying_picks(
@@ -175,7 +177,9 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         max_feed_age_hours = float(params.get("max_feed_age_hours", 24.0))
         max_quote_age = float(params.get("max_quote_age_seconds", 180.0))
         max_spread_bps = float(params.get("max_spread_bps", 40.0))
-        use_unsettled_sell = bool(params.get("use_unsettled_sell_proceeds", False))
+        cost_bps = max(0.0, float(params.get("cost_bps", 18.0)))
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        is_live_or_paper = exec_mode in ("live", "paper")
 
         regime = evaluate_market_regime(as_of, market_data, context)
         buffer_rate = 0.0020
@@ -191,19 +195,17 @@ class OnTapQuantPicksStrategy(BaseStrategy):
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
-        projected_bp = max(
-            0.0,
-            float(portfolio.buying_power_usd) - float(portfolio.reserved_buying_power_usd),
-        )
+        # Never pre-credit unsettled sell proceeds; account for reserved BP + pending buy orders
+        projected_bp = self.effective_buying_power(portfolio)
         pending_sells = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
         pending_buys = {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}
 
         # 1) Exits
         for raw_sym, pos in sorted(portfolio.positions.items()):
             sym = raw_sym.strip().upper()
-            if not self._is_owned_by_strategy(pos.owner_strategy_id):
+            if not self._is_owned_by_strategy(pos.owner_strategy_id, context=context):
                 continue
-            if sym in pending_sells:
+            if sym in pending_sells or self.has_pending_order_for(portfolio, sym, side="sell"):
                 continue
             sellable_qty = float(pos.sellable_qty)
             if sellable_qty < 1.0:
@@ -220,18 +222,19 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             ref_stop = pick.get("stop_loss") if pick else None
             ref_target = pick.get("target") if pick else None
 
+            # Never widen stop-loss when Stock on Tap refreshes recommendation downward:
+            # anchor floor to max(initial_stop_loss, fallback_sl), only allow ref_stop to tighten upward.
             stop_level: float | None = None
             if avg_price > 0:
                 fallback_sl = avg_price * (1.0 - fallback_stop_pct / 100.0)
+                stop_level = fallback_sl
                 if ref_stop is not None and ref_stop < avg_price:
-                    stop_level = max(float(ref_stop), fallback_sl)
-                else:
-                    stop_level = fallback_sl
+                    stop_level = max(stop_level, float(ref_stop))
             elif ref_stop is not None:
                 stop_level = float(ref_stop)
 
             if pos.initial_stop_loss is not None and pos.initial_stop_loss > 0:
-                stop_level = max(stop_level or pos.initial_stop_loss, pos.initial_stop_loss)
+                stop_level = max(stop_level or float(pos.initial_stop_loss), float(pos.initial_stop_loss))
 
             target_level: float | None = None
             if ref_target is not None and (avg_price <= 0 or ref_target > avg_price):
@@ -292,26 +295,21 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     )
                 )
                 exited_symbols.add(sym)
-                if use_unsettled_sell:
-                    projected_bp += sell_qty * close * (1.0 - buffer_rate)
 
         # 2) Entries
-        total_equity = float(portfolio.total_equity_usd)
-        if total_equity <= 0 or not qualifying or not regime.allow_new_entries:
+        if not bool(params.get("enabled", True)):
+            return sell_intents
+        if not self.session_allows_entry(context):
+            return sell_intents
+        allocated_equity = self.strategy_allocated_equity(portfolio)
+        if allocated_equity <= 0 or not qualifying or not regime.allow_new_entries:
             return sell_intents
 
-        acct = portfolio.account_risk
-        if acct is not None:
-            max_dl = float(params.get("max_daily_loss_pct", 2.5))
-            max_fail = int(params.get("max_consecutive_failures", 3))
-            max_trades = int(params.get("max_daily_trades", 12))
-            if (
-                acct.kill_switch_active
-                or (acct.daily_realized_pnl_pct + acct.daily_unrealized_pnl_pct) <= -abs(max_dl)
-                or acct.consecutive_order_failures >= max_fail
-                or acct.daily_trade_count >= max_trades
-            ):
-                return sell_intents
+        if not self.account_risk_allows_entry(portfolio):
+            return sell_intents
+
+        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+            return sell_intents
 
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
@@ -320,13 +318,14 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
-            if float(pos.qty) > 0 and (not use_unsettled_sell or s.strip().upper() not in exited_symbols)
+            if float(pos.qty) > 0 and self._is_owned_by_strategy(pos.owner_strategy_id, context=context)
         }
         occupied_slots = active_held | pending_buys
         available_slots = max(0, eff_max_pos - len(occupied_slots))
         if available_slots <= 0:
             return sell_intents
 
+        acct = portfolio.account_risk
         stopped_out_today = {s.strip().upper() for s in (acct.stopped_out_today if acct else set())}
         sm_fresh = True
         if enforce_freshness and context and context.statuses:
@@ -335,6 +334,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         candidates: list[dict[str, Any]] = []
         for sym, pick in qualifying.items():
             if sym in occupied_slots or sym in exited_symbols or sym in stopped_out_today:
+                continue
+            if self.has_pending_order_for(portfolio, sym):
                 continue
             if exclude_high_chasing and pick.get("chasing_risk") == "HIGH":
                 continue
@@ -380,7 +381,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             if close <= 0:
                 continue
 
-            # Recompute Risk/Reward at LIVE price
+            # Recompute Risk/Reward at LIVE entry price net of round-trip transaction costs
             ref_stop = pick.get("stop_loss")
             ref_target = pick.get("target")
             eff_stop = (
@@ -393,9 +394,10 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                 if (ref_target is not None and float(ref_target) > close)
                 else (close * (1.0 + fallback_tp_pct / 100.0) if ref_target is None else float(ref_target))
             )
+            rt_cost_ps = close * (cost_bps / 10000.0)
             if ref_stop is not None or ref_target is not None:
-                risk_ps = close - eff_stop
-                reward_ps = eff_target - close
+                risk_ps = (close - eff_stop) + rt_cost_ps
+                reward_ps = max(0.0, (eff_target - close) - rt_cost_ps)
                 live_rrr = (reward_ps / risk_ps) if risk_ps > 0 else 0.0
                 if live_rrr < min_risk_reward:
                     continue
@@ -453,7 +455,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         for cand in candidates[:available_slots]:
             sym = cand["symbol"]
             close = cand["close"]
-            alloc_usd = min(total_equity * eff_pos_pct, projected_bp)
+            alloc_usd = min(allocated_equity * eff_pos_pct, projected_bp)
             qty = float(math.floor(alloc_usd / (close * (1.0 + buffer_rate))))
             if qty < 1.0 or qty * close < min_order_usd:
                 continue
