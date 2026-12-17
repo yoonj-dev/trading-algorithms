@@ -27,6 +27,8 @@ class ConfigFieldSpec:
     max_value: float | None = None
     allowed_values: tuple[Any, ...] | None = None
     is_safety_guard: bool = False
+    label_ko: str = ""
+    description_ko: str = ""
 
 
 # --- Immutable Safety Guards (cannot be weakened in live/paper modes) ---
@@ -244,12 +246,77 @@ STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
         ConfigFieldSpec("enable_emergency_risk_reduction", True, "bool", "flag", "Allow mid-period defensive exits during VIX/bear emergencies.", "exits"),
     ),
     "target_rebalance": (
-        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Target Rebalance.", "activation"),
-        ConfigFieldSpec("priority", 50, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100),
-        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Share of account equity allocated to Target Rebalance.", "allocation", 0.05, 1.0),
-        ConfigFieldSpec("risk_budget_pct", 0.5, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0),
-        ConfigFieldSpec("drift_threshold_pct", 5.0, "float", "pct", "Minimum weight drift (%p) to trigger rebalancing.", "rebalance", 0.5, 25.0),
-        ConfigFieldSpec("round_trip_cost_bps", 18.0, "float", "bps", "Estimated round-trip transaction cost for cost-aware drift threshold.", "costs", 0.0, 100.0),
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Target Rebalance.", "activation", label_ko="전략 활성화", description_ko="신규 매수 진입 허용 여부(비활성 시 보유 위험 관리만 유지)."),
+        ConfigFieldSpec("priority", 50, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="계좌 위험 예산 공유 시 실행 순서(낮을수록 우선)."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Share of account equity allocated to Target Rebalance.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 전략 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 0.5, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략별 미실현 손절 위험 상한(%)."),
+        ConfigFieldSpec("drift_threshold_pct", 5.0, "float", "pct", "Minimum weight drift (%p) to trigger rebalancing.", "rebalance", 0.5, 25.0, label_ko="리밸런싱 괴리율", description_ko="목표 비중 대비 괴리율 임계치(%p)."),
+        ConfigFieldSpec("round_trip_cost_bps", 18.0, "float", "bps", "Estimated round-trip transaction cost for cost-aware drift threshold.", "costs", 0.0, 100.0, label_ko="왕복 거래비용", description_ko="수수료·슬리피지 반영 임계치 산출용 비용(bps)."),
+    ),
+    "earnings_surprise_momentum": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for PEAD.", "activation", label_ko="전략 활성화", description_ko="실적 서프라이즈 추종(PEAD) 신규 진입 허용."),
+        ConfigFieldSpec("priority", 15, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("min_eps_surprise_pct", 5.0, "float", "pct", "Minimum EPS surprise %.", "selection", 1.0, 50.0, label_ko="최소 EPS 서프라이즈", description_ko="컨센서스 대비 최소 EPS 상회율(%)."),
+        ConfigFieldSpec("min_rvol", 1.3, "float", "multiple", "Minimum relative volume.", "selection", 0.5, 5.0, label_ko="최소 상대거래량", description_ko="평균 대비 최소 상대거래량 배수."),
+        ConfigFieldSpec("atr_stop_mult", 1.8, "float", "multiple", "ATR stop multiplier.", "exits", 0.5, 4.0, label_ko="ATR 손절 배수", description_ko="ATR 기반 초기 손절 배수."),
+        ConfigFieldSpec("max_holding_days", 20, "int", "days", "Maximum holding period (1-20d).", "exits", 1, 30, label_ko="최대 보유 기간", description_ko="실적 드리프트 최대 보유 거래일."),
+    ),
+    "opening_range_breakout": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for ORB.", "activation", label_ko="전략 활성화", description_ko="장 초반 돌파(ORB) 신규 진입 허용."),
+        ConfigFieldSpec("priority", 12, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.12, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("orb_window_minutes", 15, "int", "minutes", "Opening range window (5/15/30m).", "selection", 5, 30, allowed_values=(5, 15, 30), label_ko="초반 범위 시간", description_ko="정규장 개장 후 가격 범위 설정 시간(분)."),
+        ConfigFieldSpec("min_risk_reward", 1.5, "float", "ratio", "Minimum range-based RRR.", "selection", 1.0, 5.0, label_ko="최소 손익비", description_ko="돌파 범위 대비 최소 순손익비."),
+        ConfigFieldSpec("flatten_minutes_before_close", 15, "int", "minutes", "EOD flatten cutoff.", "exits", 5, 60, label_ko="장마감 청산 시각", description_ko="정규장 종료 전 당일 청산 시작(분)."),
+    ),
+    "short_term_mean_reversion": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Mean Reversion.", "activation", label_ko="전략 활성화", description_ko="급락 후 반등(Mean Reversion) 신규 진입 허용."),
+        ConfigFieldSpec("priority", 25, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.12, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("rsi2_max", 15.0, "float", "index", "Maximum RSI(2) for oversold.", "selection", 2.0, 35.0, label_ko="RSI(2) 상한", description_ko="단기 과매도 판단 RSI(2) 기준."),
+        ConfigFieldSpec("min_atr_drop_mult", 1.8, "float", "multiple", "Minimum ATR drop multiple.", "selection", 1.0, 5.0, label_ko="ATR 하락 배수", description_ko="최근 고점 대비 최소 ATR 하락 폭."),
+        ConfigFieldSpec("max_holding_days", 5, "int", "days", "Maximum holding period (1-5d).", "exits", 1, 10, label_ko="최대 보유 기간", description_ko="단기 반등 최대 보유 거래일."),
+    ),
+    "relative_strength_rotation": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for RS Rotation.", "activation", label_ko="전략 활성화", description_ko="주도주 집중 로테이션 신규 진입 허용."),
+        ConfigFieldSpec("priority", 22, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("entry_top_n", 4, "int", "count", "Top-N entry leaders (3-5).", "positions", 2, 6, label_ko="진입 상위 종목 수", description_ko="집중 투자할 최상위 주도주 수."),
+        ConfigFieldSpec("exit_rank_threshold", 8, "int", "rank", "Exit rank hysteresis threshold.", "exits", 4, 20, label_ko="퇴출 순위 임계치", description_ko="반복 매매 방지용 퇴출 순위 기준."),
+        ConfigFieldSpec("max_holding_days", 20, "int", "days", "Maximum holding period.", "exits", 3, 40, label_ko="최대 보유 기간", description_ko="주도주 최대 보유 거래일."),
+    ),
+    "volatility_contraction_breakout": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for VCP.", "activation", label_ko="전략 활성화", description_ko="변동성 수축 후 돌파(VCP) 신규 진입 허용."),
+        ConfigFieldSpec("priority", 28, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("max_atr_contraction_ratio", 0.85, "float", "ratio", "Max recent/prior ATR ratio.", "selection", 0.3, 1.0, label_ko="ATR 수축 비율 상한", description_ko="최근 ATR / 직전 ATR 최대 비율."),
+        ConfigFieldSpec("min_breakout_vol_ratio", 1.30, "float", "multiple", "Min breakout volume surge.", "selection", 1.0, 4.0, label_ko="돌파 거래량 배수", description_ko="수축 구간 평균 대비 돌파 거래량 배수."),
+        ConfigFieldSpec("max_holding_days", 30, "int", "days", "Maximum holding period (3-30d).", "exits", 3, 60, label_ko="최대 보유 기간", description_ko="VCP 돌파 최대 보유 거래일."),
+    ),
+    "event_driven_momentum": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for News/Event Momentum.", "activation", label_ko="전략 활성화", description_ko="뉴스·이벤트 모멘텀 신규 진입 허용."),
+        ConfigFieldSpec("priority", 18, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.12, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("min_event_score", 70.0, "float", "score", "Minimum AI/event quality score.", "selection", 40.0, 100.0, label_ko="최소 이벤트 점수", description_ko="중요도·신뢰도·신규성·감성 종합 점수 하한."),
+        ConfigFieldSpec("max_news_age_hours", 24.0, "float", "hours", "Maximum news freshness window.", "selection", 1.0, 72.0, label_ko="뉴스 최신성 한도", description_ko="뉴스 발행 후 유효 시간(시간)."),
+        ConfigFieldSpec("max_holding_days", 5, "int", "days", "Maximum holding period (0-5d).", "exits", 1, 15, label_ko="최대 보유 기간", description_ko="이벤트 모멘텀 최대 보유 거래일."),
+    ),
+    "bear_market_tactical": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Bear Market Tactical.", "activation", label_ko="전략 활성화", description_ko="하락장 인버스 ETF 신규 진입 허용."),
+        ConfigFieldSpec("priority", 14, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("enable_leveraged_inverse", True, "bool", "flag", "Allow 3x inverse ETFs within unified 15% cap.", "leveraged_etf", label_ko="레버리지 인버스 허용", description_ko="통합 10~15% 레버리지 한도 내 3배 인버스(당일 청산) 허용."),
+        ConfigFieldSpec("leveraged_sleeve_target_pct", 0.125, "float", "ratio", "Shared leveraged ETF target weight (10-15%).", "leveraged_etf", 0.05, 0.15, label_ko="레버리지 목표 비중", description_ko="상승·하락 레버리지 통합 목표 비중(12.5%)."),
+        ConfigFieldSpec("max_leveraged_exposure_pct", 0.15, "float", "ratio", "Shared leveraged ETF max weight (15%).", "leveraged_etf", 0.05, 0.15, label_ko="레버리지 최대 비중", description_ko="상승·하락 레버리지 통합 최대 한도(15%)."),
+        ConfigFieldSpec("min_bear_signals", 3, "int", "count", "Minimum bearish confirmations required.", "selection", 2, 6, label_ko="최소 하락 확인 신호 수", description_ko="복수 하락 추세·폭·VWAP 확인 신호 개수."),
     ),
 }
 

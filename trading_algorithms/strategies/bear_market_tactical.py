@@ -1,0 +1,256 @@
+"""Bear Market Tactical Inverse ETF strategy (`bear_market_tactical`).
+
+Actively profits during confirmed bear/downtrend regimes using liquid 1x inverse ETFs
+(SH, PSQ, RWM) and 3x leveraged inverse ETFs (SPXS, SQQQ, SOXS, TZA).
+- Requires MULTIPLE bearish confirmations (downtrend + weak breadth + below VWAP + elevated vol),
+  never entering on a VIX spike or index dip alone.
+- Separates 1x inverse (tactical multi-day with tight squeeze stop) from 3x leveraged inverse
+  (intraday-only EOD flatten, sharing the unified 10~15% total leveraged ETF cap).
+- Sensitive exits on sharp bounces, short squeezes, or downtrend termination.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
+from trading_algorithms.portfolio_risk import compute_portfolio_risk_snapshot
+from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
+from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_sma, record_diagnostic
+from trading_algorithms.universe import (
+    INVERSE_ETFS,
+    LEVERAGED_INVERSE_ETFS,
+    is_bear_leveraged_etf,
+    is_bull_leveraged_etf,
+)
+
+
+class BearMarketTacticalStrategy(BaseStrategy):
+    """Tactical bear-market strategy trading 1x and 3x inverse ETFs under unified leverage cap."""
+
+    strategy_id = "bear_market_tactical"
+    display_name = "하락장 인버스 ETF"
+    holding_horizon = "bear_tactical_intraday_or_short"
+    overnight_hold_policy = "leveraged_intraday_only_1x_short_swing"
+    description = (
+        "Multi-signal bear-market inverse ETF strategy (SH/PSQ/RWM 1x and SPXS/SQQQ/SOXS/TZA 3x) "
+        "with short-squeeze protection, EOD flatten for 3x inverse, and unified 10-15% leverage cap."
+    )
+    default_params: dict[str, Any] = {
+        "enabled": False,
+        "capital_allocation_pct": 0.15,
+        "inverse_1x_universe": ["SH", "PSQ", "RWM"],
+        "inverse_3x_universe": ["SQQQ", "SPXS", "SOXS", "TZA"],
+        "enable_leveraged_inverse": True,
+        "leveraged_sleeve_target_pct": 0.125,  # Shared 10-15% user policy (target 12.5%, max 15%)
+        "max_leveraged_exposure_pct": 0.15,
+        "min_bear_signals": 3,  # Requires >= 3 distinct bearish confirmations
+        "vix_min_for_bear": 22.0,
+        "squeeze_stop_pct_1x": 2.5,
+        "squeeze_stop_pct_3x": 4.0,
+        "trailing_stop_pct_1x": 2.0,
+        "trailing_stop_pct_3x": 3.0,
+        "flatten_minutes_before_close": 15,
+        "max_positions": 2,
+        "enforce_position_ownership": True,
+        "use_unsettled_sell_proceeds": False,
+    }
+
+    def generate_signals(
+        self,
+        as_of: str,
+        market_data: dict[str, list[OHLCVBar]],
+        portfolio: PortfolioState,
+        context: MarketContext | None = None,
+    ) -> list[OrderIntent]:
+        params = self.params
+        inv_1x = [str(s).strip().upper() for s in (params.get("inverse_1x_universe") or list(INVERSE_ETFS)) if str(s).strip()]
+        inv_3x = [str(s).strip().upper() for s in (params.get("inverse_3x_universe") or list(LEVERAGED_INVERSE_ETFS)) if str(s).strip()]
+        enable_3x = bool(params.get("enable_leveraged_inverse", True))
+        lev_target = min(0.15, max(0.05, float(params.get("leveraged_sleeve_target_pct", 0.125))))
+        lev_cap = min(0.15, max(0.05, float(params.get("max_leveraged_exposure_pct", 0.15))))
+        min_bear_sigs = max(2, int(params.get("min_bear_signals", 3)))
+        vix_min = float(params.get("vix_min_for_bear", 22.0))
+        stop_1x = float(params.get("squeeze_stop_pct_1x", 2.5))
+        stop_3x = float(params.get("squeeze_stop_pct_3x", 4.0))
+        trail_1x = float(params.get("trailing_stop_pct_1x", 2.0))
+        trail_3x = float(params.get("trailing_stop_pct_3x", 3.0))
+        flatten_mins = int(params.get("flatten_minutes_before_close", 15))
+        max_positions = max(1, int(params.get("max_positions", 2)))
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        is_live_or_paper = exec_mode in ("live", "paper")
+
+        regime = evaluate_market_regime(as_of, market_data, context)
+        ms = (context.market_session if context else {}) or {}
+        mins_to_close = ms.get("minutes_to_regular_close")
+        near_eod = mins_to_close is not None and float(mins_to_close) <= float(flatten_mins)
+
+        # Evaluate multi-factor bearish confirmation signals (never single-factor VIX or dip alone)
+        spy_bars = bars_up_to(market_data.get("SPY"), as_of)
+        qqq_bars = bars_up_to(market_data.get("QQQ"), as_of)
+        spy_m = compute_intraday_metrics("SPY", as_of, market_data, context)
+        qqq_m = compute_intraday_metrics("QQQ", as_of, market_data, context)
+        spy_px = float(spy_m["price"] or (spy_bars[-1].close if spy_bars else 0.0))
+        qqq_px = float(qqq_m["price"] or (qqq_bars[-1].close if qqq_bars else 0.0))
+        spy_sma20 = calc_sma(spy_bars, 20) if spy_bars else None
+        spy_sma50 = calc_sma(spy_bars, 50) if spy_bars else None
+
+        bear_signals: list[str] = []
+        if spy_sma20 is not None and spy_px > 0 and spy_px < spy_sma20:
+            bear_signals.append("spy_below_sma20")
+        if spy_sma50 is not None and spy_px > 0 and spy_px < spy_sma50:
+            bear_signals.append("spy_below_sma50")
+        if spy_m["vwap"] is not None and spy_px > 0 and spy_px < float(spy_m["vwap"]):
+            bear_signals.append("spy_below_vwap")
+        if qqq_m["change_pct"] is not None and float(qqq_m["change_pct"]) <= -0.8:
+            bear_signals.append("qqq_intraday_weak")
+        pos_sec_ratio = getattr(regime, "positive_sector_ratio", None)
+        if pos_sec_ratio is not None and float(pos_sec_ratio) <= 0.35:
+            bear_signals.append("weak_sector_breadth")
+        if context and context.vix is not None and float(context.vix) >= vix_min:
+            bear_signals.append("vix_elevated")
+        if regime.regime in ("RISK_OFF_DEFENSIVE", "CRISIS_HALT"):
+            bear_signals.append(f"regime_{regime.regime}")
+
+        sharp_bounce = bool(
+            (spy_m["change_pct"] is not None and float(spy_m["change_pct"]) >= 0.8)
+            or (spy_m["from_open_pct"] is not None and float(spy_m["from_open_pct"]) >= 0.7)
+            or regime.regime == "RISK_ON_TREND"
+        )
+
+        buffer_rate = 0.0020
+        min_order_usd = 25.0
+        projected_bp = self.effective_buying_power(portfolio)
+        sell_intents: list[OrderIntent] = []
+        exited: set[str] = set()
+
+        # 1) Sensitive exits on owned inverse ETFs (EOD flatten for 3x, squeeze stop, bounce exit)
+        for raw_sym, pos in sorted(portfolio.positions.items()):
+            sym = raw_sym.strip().upper()
+            if not self.is_owned_by_strategy(pos.owner_strategy_id, context=context):
+                continue
+            if self.has_pending_order_for(portfolio, sym, side="sell") or float(pos.sellable_qty) < 1.0:
+                continue
+            is_3x = is_bear_leveraged_etf(sym)
+            metrics = compute_intraday_metrics(sym, as_of, market_data, context)
+            bars = bars_up_to(market_data.get(sym), as_of)
+            px = float(metrics["price"] or (bars[-1].close if bars else pos.current_price))
+            if px <= 0:
+                continue
+            avg_px = float(pos.avg_price or px)
+            peak_px = max(float(pos.peak_price or 0.0), avg_px, px)
+            stop_pct = stop_3x if is_3x else stop_1x
+            trail_pct = trail_3x if is_3x else trail_1x
+            stop_px = max(avg_px * (1.0 - stop_pct / 100.0), float(pos.initial_stop_loss or 0.0))
+            trail_px = peak_px * (1.0 - trail_pct / 100.0)
+
+            reasons: list[str] = []
+            if is_3x and near_eod:
+                reasons.append("leveraged_inverse_eod_flatten")
+            elif px <= stop_px:
+                reasons.append(f"short_squeeze_stop({px:.2f}<={stop_px:.2f})")
+            elif sharp_bounce:
+                reasons.append("sharp_bounce_or_downtrend_ended")
+            elif peak_px >= avg_px * 1.02 and px <= trail_px:
+                reasons.append(f"trailing_stop({px:.2f}<={trail_px:.2f})")
+
+            if reasons:
+                qty = float(math.floor(float(pos.sellable_qty)))
+                if qty >= 1.0:
+                    intent = self.build_intent(
+                        symbol=sym, side="sell", qty=qty, price=px, context=context,
+                        target_weight=0.0,
+                        rationale_summary=f"BearTactical exit {sym}: {', '.join(reasons)}",
+                        indicators={"price": round(px, 4), "is_3x_inverse": is_3x, "stop_loss": round(stop_px, 4), "exit_stage": "signal_emitted"},
+                        feeds_used=["market_data", "live_quotes", "market_regime"],
+                        confidence=0.93,
+                    )
+                    intent.is_risk_reducing = True
+                    sell_intents.append(intent)
+                    exited.add(sym)
+
+        # 2) Entry gates: require multiple bearish confirmations & NO opposing bull leveraged holdings
+        if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
+            record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
+            return sell_intents
+        if not self.account_risk_allows_entry(portfolio):
+            return sell_intents
+        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+            return sell_intents
+        if len(bear_signals) < min_bear_sigs or sharp_bounce:
+            record_diagnostic(context, self.strategy_id, {"status": "insufficient_bear_confirmation_or_bounce", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
+            return sell_intents
+
+        # Block if opposing bull leveraged ETF is currently held
+        if any(float(p.qty) > 0 and is_bull_leveraged_etf(s) for s, p in portfolio.positions.items()):
+            record_diagnostic(context, self.strategy_id, {"status": "blocked_opposing_bull_leveraged_held", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
+            return sell_intents
+
+        total_equity = float(portfolio.total_equity_usd)
+        allocated_equity = self.strategy_allocated_equity(portfolio)
+        if total_equity <= 0 or allocated_equity <= 0:
+            return sell_intents
+
+        owned_count = sum(
+            1 for s, p in portfolio.positions.items()
+            if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
+        )
+        available_slots = max(0, max_positions - owned_count)
+        if available_slots <= 0:
+            return sell_intents
+
+        # Unified leveraged ETF headroom (bull + bear combined <= 15% of total equity!)
+        risk_snap = compute_portfolio_risk_snapshot(portfolio)
+        rem_lev_usd = max(0.0, total_equity * lev_cap - risk_snap.leveraged_exposure_usd)
+
+        # Pick best candidate: 3x inverse (intraday only, if not near EOD & leverage headroom > 0) + 1x inverse
+        candidates: list[tuple[str, bool]] = []
+        if enable_3x and not near_eod and rem_lev_usd >= min_order_usd:
+            for sym in inv_3x:
+                candidates.append((sym, True))
+        for sym in inv_1x:
+            candidates.append((sym, False))
+
+        buy_intents: list[OrderIntent] = []
+        for sym, is_3x in candidates:
+            if len(buy_intents) >= available_slots:
+                break
+            if sym in exited or self.has_pending_order_for(portfolio, sym):
+                continue
+            if sym in portfolio.positions and float(portfolio.positions[sym].qty) > 0:
+                continue
+            bars = bars_up_to(market_data.get(sym), as_of)
+            metrics = compute_intraday_metrics(sym, as_of, market_data, context)
+            px = float(metrics["price"] or (bars[-1].close if bars else 0.0))
+            if px <= 0:
+                continue
+
+            if is_3x:
+                target_usd = min(total_equity * lev_target, rem_lev_usd, allocated_equity, projected_bp)
+            else:
+                target_usd = min(allocated_equity * 0.50, projected_bp)
+
+            qty = float(math.floor(target_usd / (px * (1.0 + buffer_rate))))
+            if qty < 1.0 or qty * px < min_order_usd:
+                continue
+            notional = qty * px
+            projected_bp = max(0.0, projected_bp - notional * (1.0 + buffer_rate))
+            if is_3x:
+                rem_lev_usd = max(0.0, rem_lev_usd - notional)
+
+            stop_pct = stop_3x if is_3x else stop_1x
+            stop_loss = round(px * (1.0 - stop_pct / 100.0), 4)
+            buy_intents.append(
+                self.build_intent(
+                    symbol=sym, side="buy", qty=qty, price=px, context=context,
+                    target_weight=round(notional / total_equity, 4),
+                    rationale_summary=f"BearTactical buy {sym} ({'3x intraday' if is_3x else '1x'}): {len(bear_signals)} bear signals ({', '.join(bear_signals[:3])})",
+                    indicators={"bear_signals": bear_signals, "is_3x_inverse": is_3x, "stop_loss": stop_loss, "regime": regime.regime},
+                    feeds_used=["market_data", "live_quotes", "market_regime"],
+                    confidence=min(0.92, 0.65 + 0.05 * len(bear_signals)),
+                )
+            )
+
+        record_diagnostic(context, self.strategy_id, {"status": "ok", "regime": regime.regime, "bear_signals": bear_signals, "sells": len(sell_intents), "buys": len(buy_intents)})
+        return sell_intents + buy_intents

@@ -144,7 +144,7 @@ class TestCommonMultiStrategyArchitecture:
             "etf_dual_momentum",
             "target_rebalance",
         }
-        assert set(schema["strategies"].keys()) == expected
+        assert expected <= set(schema["strategies"].keys())
 
         ok = validate_multi_strategy_config(
             {

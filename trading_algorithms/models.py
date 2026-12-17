@@ -170,6 +170,12 @@ class MarketContext:
     regime_history: list[dict[str, Any]] = field(default_factory=list)
     execution_mode: str = "backtest"  # "live" | "paper" | "backtest"
     risk_alerts: list[dict[str, Any]] = field(default_factory=list)
+    # Extended event/data contracts for aggressive strategies (optional, point-in-time)
+    earnings_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    opening_ranges: dict[str, dict[str, Any]] = field(default_factory=dict)
+    news_events: list[dict[str, Any]] = field(default_factory=list)
+    fundamentals_by_ticker: dict[str, dict[str, Any]] = field(default_factory=dict)
+    strategy_diagnostics: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -236,6 +242,8 @@ class BacktestResult:
     win_rate_pct: float = 0.0
     payoff_ratio: float = 0.0
     profit_factor: float = 0.0
+    sortino_ratio: float = 0.0
+    calmar_ratio: float = 0.0
     avg_market_exposure_pct: float = 0.0
     max_consecutive_losses: int = 0
     total_spread_cost_usd: float = 0.0

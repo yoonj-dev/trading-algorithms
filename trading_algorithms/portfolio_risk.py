@@ -12,8 +12,70 @@ from trading_algorithms.universe import (
     get_gics_sector,
     get_leverage_factor,
     get_sub_industry,
+    is_bull_leveraged_etf,
+    is_inverse_etf,
     is_leveraged_etf,
 )
+
+# Market regime suitability multipliers across all 12 strategies (0.0 = pause new entries, 1.0 = full)
+REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
+    "RISK_ON_TREND": {
+        "intraday_market_reactive": 1.0,
+        "ontap_quant_picks": 1.0,
+        "swing_trend_following": 1.0,
+        "etf_dual_momentum": 1.0,
+        "target_rebalance": 1.0,
+        "earnings_surprise_momentum": 1.0,
+        "opening_range_breakout": 1.0,
+        "short_term_mean_reversion": 0.6,
+        "relative_strength_rotation": 1.0,
+        "volatility_contraction_breakout": 1.0,
+        "event_driven_momentum": 1.0,
+        "bear_market_tactical": 0.0,
+    },
+    "CHOPPY_NEUTRAL": {
+        "intraday_market_reactive": 0.6,
+        "ontap_quant_picks": 0.7,
+        "swing_trend_following": 0.5,
+        "etf_dual_momentum": 0.8,
+        "target_rebalance": 1.0,
+        "earnings_surprise_momentum": 0.8,
+        "opening_range_breakout": 0.5,
+        "short_term_mean_reversion": 1.0,
+        "relative_strength_rotation": 0.6,
+        "volatility_contraction_breakout": 0.6,
+        "event_driven_momentum": 0.8,
+        "bear_market_tactical": 0.0,
+    },
+    "RISK_OFF_DEFENSIVE": {
+        "intraday_market_reactive": 0.0,
+        "ontap_quant_picks": 0.0,
+        "swing_trend_following": 0.0,
+        "etf_dual_momentum": 1.0,
+        "target_rebalance": 0.5,
+        "earnings_surprise_momentum": 0.4,
+        "opening_range_breakout": 0.0,
+        "short_term_mean_reversion": 0.5,
+        "relative_strength_rotation": 0.0,
+        "volatility_contraction_breakout": 0.0,
+        "event_driven_momentum": 0.4,
+        "bear_market_tactical": 1.0,
+    },
+    "CRISIS_HALT": {
+        "intraday_market_reactive": 0.0,
+        "ontap_quant_picks": 0.0,
+        "swing_trend_following": 0.0,
+        "etf_dual_momentum": 1.0,
+        "target_rebalance": 0.0,
+        "earnings_surprise_momentum": 0.0,
+        "opening_range_breakout": 0.0,
+        "short_term_mean_reversion": 0.0,
+        "relative_strength_rotation": 0.0,
+        "volatility_contraction_breakout": 0.0,
+        "event_driven_momentum": 0.0,
+        "bear_market_tactical": 0.8,
+    },
+}
 
 
 def compute_return_correlation(
@@ -209,6 +271,7 @@ class PortfolioCoordinator:
         max_correlated_exposure_pct: float | None = None,
         correlation_threshold: float = 0.80,
         correlation_lookback_days: int = 30,
+        apply_regime_suitability: bool = False,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
@@ -221,6 +284,7 @@ class PortfolioCoordinator:
         )
         self.correlation_threshold = float(correlation_threshold)
         self.correlation_lookback_days = max(10, int(correlation_lookback_days))
+        self.apply_regime_suitability = bool(apply_regime_suitability)
 
     def coordinate_with_report(
         self,
@@ -288,6 +352,11 @@ class PortfolioCoordinator:
             sold_symbols.add(sym)
             report.accepted_sells.append(intent)
 
+        # Track bull vs bear directional ETFs to block opposing bull-leveraged & bear-inverse conflicts
+        has_bull_lev = any(float(p.qty) > 0 and is_bull_leveraged_etf(s) for s, p in portfolio.positions.items())
+        has_bear_inv = any(float(p.qty) > 0 and is_inverse_etf(s) for s, p in portfolio.positions.items())
+        active_regime_name = str((context.market_regime or {}).get("regime") or "").strip().upper() if context else ""
+
         # Pass 3: evaluate BUYs in priority order with conflict, ownership, per-strategy & account-wide caps
         bought_symbols: set[str] = set()
         for slot, intent in raw_buys:
@@ -295,6 +364,20 @@ class PortfolioCoordinator:
             sym = intent.symbol.strip().upper()
             if not slot.enabled:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_DISABLED"})
+                continue
+
+            if self.apply_regime_suitability and active_regime_name in REGIME_STRATEGY_SUITABILITY:
+                suit = float(REGIME_STRATEGY_SUITABILITY[active_regime_name].get(sid, 1.0))
+                if suit <= 0.0:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": f"REGIME_UNSUITABLE:{active_regime_name}"})
+                    continue
+
+            # Opposing bull leveraged vs bear inverse conflict guard
+            if (is_bull_leveraged_etf(sym) and has_bear_inv) or (is_inverse_etf(sym) and has_bull_lev):
+                report.conflicts_resolved.append(
+                    {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": "OPPOSING_BULL_BEAR_ETF_CONFLICT"}
+                )
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OPPOSING_BULL_BEAR_ETF_CONFLICT"})
                 continue
 
             if sym in sold_symbols:
@@ -402,6 +485,10 @@ class PortfolioCoordinator:
             sym_eff_exposure[sym] = sym_eff_exposure.get(sym, 0.0) + eff_notional
             if is_leveraged_etf(sym):
                 rem_lev_usd = max(0.0, rem_lev_usd - notional)
+            if is_bull_leveraged_etf(sym):
+                has_bull_lev = True
+            if is_inverse_etf(sym):
+                has_bear_inv = True
             if sec:
                 sec_used[sec] = sec_used.get(sec, 0.0) + eff_notional
             if sub:

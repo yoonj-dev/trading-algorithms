@@ -60,6 +60,17 @@ STATIC_EXCHANGE_MAP: dict[str, str] = {
     "BR": "NY",
     "CMCSA": "OQ",
     "PDD": "OQ",
+    "SH": "AX",
+    "PSQ": "OQ",
+    "RWM": "AX",
+    "SPXS": "AX",
+    "SQQQ": "OQ",
+    "SOXS": "AX",
+    "TZA": "AX",
+    "SOXL": "AX",
+    "TQQQ": "OQ",
+    "TECL": "AX",
+    "QLD": "AX",
 }
 
 
@@ -143,6 +154,55 @@ def calc_return_pct(bars: list[OHLCVBar], lookback: int) -> float | None:
     if base_close <= 0:
         return None
     return ((cur_close / base_close) - 1.0) * 100.0
+
+
+def calc_rsi(bars: list[OHLCVBar], period: int = 14) -> float | None:
+    """Compute Wilder-smoothed RSI over trailing `period` changes (supports RSI(2), RSI(5), RSI(14))."""
+    if period <= 0 or len(bars) < period + 1:
+        return None
+    gains: list[float] = []
+    losses: list[float] = []
+    window = bars[-(period + 1):]
+    for i in range(1, len(window)):
+        diff = window[i].close - window[i - 1].close
+        gains.append(max(0.0, diff))
+        losses.append(max(0.0, -diff))
+    avg_gain = sum(gains) / float(period)
+    avg_loss = sum(losses) / float(period)
+    if avg_loss <= 1e-12:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def calc_bollinger_bands(
+    bars: list[OHLCVBar],
+    period: int = 20,
+    num_std: float = 2.0,
+) -> tuple[float, float, float, float] | None:
+    """Return `(middle, upper, lower, bandwidth_pct)` for Bollinger Bands."""
+    if period < 2 or len(bars) < period:
+        return None
+    closes = [b.close for b in bars[-period:]]
+    mean = sum(closes) / float(period)
+    if mean <= 0:
+        return None
+    var = sum((c - mean) ** 2 for c in closes) / float(period)
+    std = math.sqrt(max(0.0, var))
+    upper = mean + num_std * std
+    lower = mean - num_std * std
+    bw_pct = ((upper - lower) / mean) * 100.0
+    return mean, upper, lower, bw_pct
+
+
+def record_diagnostic(
+    context: MarketContext | None,
+    strategy_id: str,
+    payload: dict[str, Any],
+) -> None:
+    """Attach structured per-strategy decision rationale, candidate scores, and exclusions to context."""
+    if context is not None and isinstance(context.strategy_diagnostics, dict):
+        context.strategy_diagnostics[strategy_id] = payload
 
 
 def count_trading_days_since(bars: list[OHLCVBar], entry_date: str | None, as_of: str) -> int:

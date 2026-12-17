@@ -589,11 +589,31 @@ def benchmark_buy_and_hold(
     }
 
 
+def _compute_sortino_and_calmar(res: BacktestResult) -> tuple[float, float]:
+    rets = list(_daily_returns_from_curve(res.daily_equity_curve).values())
+    sortino = 0.0
+    if len(rets) >= 2:
+        mean_r = sum(rets) / len(rets)
+        downside = [min(0.0, r) ** 2 for r in rets]
+        dd_dev = math.sqrt(sum(downside) / len(downside))
+        if dd_dev > 1e-12:
+            sortino = round((mean_r / dd_dev) * math.sqrt(252.0), 2)
+    mdd_abs = abs(float(res.max_drawdown_pct or 0.0))
+    calmar = round(float(res.cagr_pct) / mdd_abs, 2) if mdd_abs > 1e-6 else 0.0
+    return sortino, calmar
+
+
 def _summarize_res(res: BacktestResult) -> dict[str, Any]:
+    sortino, calmar = _compute_sortino_and_calmar(res)
     return {
         "return_pct": res.total_return_pct,
+        "cagr_pct": res.cagr_pct,
         "mdd_pct": res.max_drawdown_pct,
         "sharpe": res.sharpe_ratio,
+        "sortino": sortino,
+        "calmar": calmar,
+        "profit_factor": res.profit_factor,
+        "win_rate_pct": res.win_rate_pct,
         "payoff_ratio": res.payoff_ratio,
         "turnover_pct": res.turnover_pct,
         "exposure_pct": res.avg_market_exposure_pct,
@@ -816,6 +836,120 @@ def run_multi_strategy_evaluation(
             "delta_return_pct": round(sm_on.total_return_pct - sm_off.total_return_pct, 4),
             "delta_sharpe": round(sm_on.sharpe_ratio - sm_off.sharpe_ratio, 4),
         },
+        "benchmarks": {
+            "cash_baseline": {"return_pct": 0.0, "mdd_pct": 0.0, "sharpe": 0.0},
+            "spy_bh": benchmark_buy_and_hold(ds, "SPY", start_idx=start_idx),
+            "qqq_bh": benchmark_buy_and_hold(ds, "QQQ", start_idx=start_idx),
+        },
+    }
+
+
+def run_twelve_strategy_evaluation(
+    *,
+    dataset: RegimeDataset | None = None,
+    evaluation_kind: str | None = None,
+    n_days: int = 35,
+    warmup_days: int = 65,
+    seed: int = 42,
+    cost_config: BacktestConfig | None = None,
+) -> dict[str, Any]:
+    """Evaluate all 12 strategies individually + 5-strategy baseline vs 12-strategy combined portfolio.
+
+    Computes Return, CAGR, MDD, Sharpe, Sortino, Calmar, Profit Factor, Win Rate, Payoff Ratio,
+    Turnover, Costs, 12x12 inter-strategy correlation matrix, and 12-vs-5 incremental benefit.
+    """
+    from trading_algorithms.portfolio_risk import PortfolioCoordinator, StrategySlot
+    from trading_algorithms.strategies import list_default_strategies
+
+    is_synthetic = dataset is None
+    ds = dataset if dataset is not None else generate_multi_regime_dataset("uptrend", n_days=n_days, warmup_days=warmup_days, seed=seed)
+    start_idx = warmup_days if is_synthetic else min(warmup_days, max(1, len(ds.dates) // 3))
+    cfg = cost_config or BacktestConfig(initial_capital_usd=10000.0, fee_bps=4.0, spread_bps=4.0, slippage_bps=3.0)
+
+    core_5_ids = {
+        "intraday_market_reactive",
+        "ontap_quant_picks",
+        "swing_trend_following",
+        "etf_dual_momentum",
+        "target_rebalance",
+    }
+
+    all_strats = list_default_strategies()
+    indiv_summary: dict[str, Any] = {}
+    daily_rets_by_strat: dict[str, dict[str, float]] = {}
+
+    for base_s in all_strats:
+        sid = base_s.strategy_id
+        override: dict[str, Any] = {"enabled": True}
+        if sid == "target_rebalance":
+            override["targets"] = {"SPY": 0.50, "QQQ": 0.50}
+        strat = type(base_s)(params=override)
+        res = run_strategy_backtest(strat, ds, config=cfg, start_idx=start_idx)
+        indiv_summary[sid] = _summarize_res(res)
+        daily_rets_by_strat[sid] = _daily_returns_from_curve(res.daily_equity_curve)
+
+    # 5-strategy baseline coordinated portfolio
+    slots_5 = [
+        StrategySlot(
+            strategy=type(s)(params={"enabled": True, **({"targets": {"SPY": 0.50, "QQQ": 0.50}} if s.strategy_id == "target_rebalance" else {})}),
+            enabled=True,
+            priority=10 + idx * 5,
+            capital_allocation_pct=0.20,
+        )
+        for idx, s in enumerate(s for s in all_strats if s.strategy_id in core_5_ids)
+    ]
+    res_5 = run_strategy_backtest(
+        _CoordinatedPortfolioStrategy(PortfolioCoordinator(slots_5, max_portfolio_open_risk_pct=4.0, max_leveraged_exposure_pct=0.15)),
+        ds,
+        config=cfg,
+        start_idx=start_idx,
+    )
+
+    # 12-strategy combined coordinated portfolio (regime suitability enabled)
+    slots_12 = [
+        StrategySlot(
+            strategy=type(s)(params={"enabled": True, **({"targets": {"SPY": 0.50, "QQQ": 0.50}} if s.strategy_id == "target_rebalance" else {})}),
+            enabled=True,
+            priority=10 + idx * 5,
+            capital_allocation_pct=round(1.0 / len(all_strats), 4),
+        )
+        for idx, s in enumerate(all_strats)
+    ]
+    res_12 = run_strategy_backtest(
+        _CoordinatedPortfolioStrategy(
+            PortfolioCoordinator(slots_12, max_portfolio_open_risk_pct=4.0, max_leveraged_exposure_pct=0.15, apply_regime_suitability=True)
+        ),
+        ds,
+        config=cfg,
+        start_idx=start_idx,
+    )
+
+    sids = [s.strategy_id for s in all_strats]
+    corr_matrix: dict[str, dict[str, float | None]] = {}
+    for a in sids:
+        corr_matrix[a] = {}
+        ra = daily_rets_by_strat[a]
+        for b in sids:
+            if a == b:
+                corr_matrix[a][b] = 1.0
+                continue
+            rb = daily_rets_by_strat[b]
+            common_d = sorted(set(ra.keys()) & set(rb.keys()))
+            corr_matrix[a][b] = _pearson_corr([ra[d] for d in common_d], [rb[d] for d in common_d])
+
+    return {
+        "evaluation_kind": evaluation_kind or ("synthetic_stress_test" if is_synthetic else "historical_market_backtest"),
+        "disclaimer": "Synthetic stress test results must not be interpreted as live trading performance." if is_synthetic else "Historical market backtest.",
+        "strategy_count": len(all_strats),
+        "individual_strategies": indiv_summary,
+        "core_5_combined": _summarize_res(res_5),
+        "all_12_combined": _summarize_res(res_12),
+        "incremental_12_vs_5": {
+            "delta_return_pct": round(res_12.total_return_pct - res_5.total_return_pct, 2),
+            "delta_mdd_pct": round(res_12.max_drawdown_pct - res_5.max_drawdown_pct, 2),
+            "delta_sharpe": round(res_12.sharpe_ratio - res_5.sharpe_ratio, 2),
+        },
+        "strategy_correlation_matrix": corr_matrix,
         "benchmarks": {
             "cash_baseline": {"return_pct": 0.0, "mdd_pct": 0.0, "sharpe": 0.0},
             "spy_bh": benchmark_buy_and_hold(ds, "SPY", start_idx=start_idx),

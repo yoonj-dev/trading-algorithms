@@ -37,7 +37,7 @@ SUB_INDUSTRY_ETFS: dict[str, str] = {
     "KRE": "Regional Banks",
 }
 
-# Leveraged intraday-only ETFs (strictly capped at 10-15% of total equity, RISK_ON_TREND only, no overnight hold)
+# Leveraged bull intraday-only ETFs (unified 10-15% cap shared with leveraged bear ETFs)
 LEVERAGED_INTRADAY_ETFS: dict[str, str] = {
     "SOXL": "SMH",   # 3x Semiconductors -> tracks SMH/XLK
     "TQQQ": "XLK",   # 3x Nasdaq-100 -> tracks QQQ/XLK
@@ -45,11 +45,27 @@ LEVERAGED_INTRADAY_ETFS: dict[str, str] = {
     "QLD": "XLK",    # 2x Nasdaq-100 -> tracks QQQ/XLK
 }
 
+# 1x Inverse ETFs (tactical bear exposure; multi-day permitted with strict squeeze stops)
+INVERSE_ETFS: dict[str, dict[str, Any]] = {
+    "SH": {"leverage": 1.0, "direction": "bear", "underlying": "SPY", "sector": None, "sub_industry": None},
+    "PSQ": {"leverage": 1.0, "direction": "bear", "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "RWM": {"leverage": 1.0, "direction": "bear", "underlying": "IWM", "sector": None, "sub_industry": None},
+}
+
+# 3x Leveraged Inverse ETFs (intraday-only default; share unified 10-15% leveraged ETF cap)
+LEVERAGED_INVERSE_ETFS: dict[str, dict[str, Any]] = {
+    "SPXS": {"leverage": 3.0, "direction": "bear", "underlying": "SPY", "sector": None, "sub_industry": None},
+    "SQQQ": {"leverage": 3.0, "direction": "bear", "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "SOXS": {"leverage": 3.0, "direction": "bear", "underlying": "SMH", "sector": "XLK", "sub_industry": "SMH"},
+    "TZA": {"leverage": 3.0, "direction": "bear", "underlying": "IWM", "sector": None, "sub_industry": None},
+}
+
 LEVERAGED_ETF_META: dict[str, dict[str, Any]] = {
-    "SOXL": {"leverage": 3.0, "underlying": "SMH", "sector": "XLK", "sub_industry": "SMH"},
-    "TQQQ": {"leverage": 3.0, "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
-    "TECL": {"leverage": 3.0, "underlying": "XLK", "sector": "XLK", "sub_industry": None},
-    "QLD": {"leverage": 2.0, "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "SOXL": {"leverage": 3.0, "direction": "bull", "underlying": "SMH", "sector": "XLK", "sub_industry": "SMH"},
+    "TQQQ": {"leverage": 3.0, "direction": "bull", "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "TECL": {"leverage": 3.0, "direction": "bull", "underlying": "XLK", "sector": "XLK", "sub_industry": None},
+    "QLD": {"leverage": 2.0, "direction": "bull", "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    **LEVERAGED_INVERSE_ETFS,
 }
 
 # Backward-compatible union used for quote pre-fetching
@@ -127,7 +143,29 @@ def get_sub_industry(symbol: str) -> str | None:
 
 
 def is_leveraged_etf(symbol: str) -> bool:
-    return symbol.strip().upper() in LEVERAGED_INTRADAY_ETFS
+    """True for BOTH bull and bear 2x/3x leveraged ETFs (unified 10-15% account cap)."""
+    return symbol.strip().upper() in LEVERAGED_ETF_META
+
+
+def is_inverse_etf(symbol: str) -> bool:
+    """True for any 1x or leveraged inverse (bear) ETF."""
+    sym = symbol.strip().upper()
+    return sym in INVERSE_ETFS or sym in LEVERAGED_INVERSE_ETFS
+
+
+def is_bull_leveraged_etf(symbol: str) -> bool:
+    meta = LEVERAGED_ETF_META.get(symbol.strip().upper())
+    return bool(meta and meta.get("direction") == "bull")
+
+
+def is_bear_leveraged_etf(symbol: str) -> bool:
+    meta = LEVERAGED_ETF_META.get(symbol.strip().upper())
+    return bool(meta and meta.get("direction") == "bear")
+
+
+def get_etf_direction(symbol: str) -> str:
+    """Return 'bear' for inverse/leveraged-inverse ETFs, otherwise 'bull'."""
+    return "bear" if is_inverse_etf(symbol) else "bull"
 
 
 def get_leverage_factor(symbol: str) -> float:
@@ -137,11 +175,11 @@ def get_leverage_factor(symbol: str) -> float:
 
 # Canonical underlying exposure groups to prevent duplicate ETF allocation (e.g. SPY+VOO or QQQ+QQQM)
 ETF_UNDERLYING_GROUP_MAP: dict[str, str] = {
-    "SPY": "SP500", "IVV": "SP500", "VOO": "SP500", "SPLG": "SP500", "UPRO": "SP500", "SSO": "SP500",
-    "QQQ": "NASDAQ100", "QQQM": "NASDAQ100", "TQQQ": "NASDAQ100", "QLD": "NASDAQ100",
-    "SMH": "SEMICONDUCTORS", "SOXX": "SEMICONDUCTORS", "SOXL": "SEMICONDUCTORS",
+    "SPY": "SP500", "IVV": "SP500", "VOO": "SP500", "SPLG": "SP500", "UPRO": "SP500", "SSO": "SP500", "SH": "SP500", "SPXS": "SP500",
+    "QQQ": "NASDAQ100", "QQQM": "NASDAQ100", "TQQQ": "NASDAQ100", "QLD": "NASDAQ100", "PSQ": "NASDAQ100", "SQQQ": "NASDAQ100",
+    "SMH": "SEMICONDUCTORS", "SOXX": "SEMICONDUCTORS", "SOXL": "SEMICONDUCTORS", "SOXS": "SEMICONDUCTORS",
     "XLK": "US_TECH", "VGT": "US_TECH", "TECL": "US_TECH",
-    "IWM": "RUSSELL2000", "VTWO": "RUSSELL2000", "TNA": "RUSSELL2000",
+    "IWM": "RUSSELL2000", "VTWO": "RUSSELL2000", "TNA": "RUSSELL2000", "RWM": "RUSSELL2000", "TZA": "RUSSELL2000",
     "DIA": "DOW30",
     "VTI": "US_TOTAL_MARKET", "ITOT": "US_TOTAL_MARKET", "SCHB": "US_TOTAL_MARKET",
     "SCHD": "US_DIVIDEND", "VYM": "US_DIVIDEND", "DGRO": "US_DIVIDEND", "VIG": "US_DIVIDEND",

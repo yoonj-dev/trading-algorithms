@@ -1,26 +1,43 @@
-"""Strategy registry and public exports for trading_algorithms (v3)."""
+"""Strategy registry and public exports for trading_algorithms (12 strategies)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from trading_algorithms.strategies.base import BaseStrategy
+from trading_algorithms.strategies.bear_market_tactical import BearMarketTacticalStrategy
+from trading_algorithms.strategies.earnings_surprise_momentum import EarningsSurpriseMomentumStrategy
 from trading_algorithms.strategies.etf_dual_momentum import ETFDualMomentumStrategy
+from trading_algorithms.strategies.event_driven_momentum import EventDrivenMomentumStrategy
 from trading_algorithms.strategies.intraday_market_reactive import (
     IntradayMarketReactiveStrategy,
     IntradayMarketReactiveV2Baseline,
 )
 from trading_algorithms.strategies.ontap_quant_picks import OnTapQuantPicksStrategy
+from trading_algorithms.strategies.opening_range_breakout import OpeningRangeBreakoutStrategy
+from trading_algorithms.strategies.relative_strength_rotation import RelativeStrengthRotationStrategy
+from trading_algorithms.strategies.short_term_mean_reversion import ShortTermMeanReversionStrategy
 from trading_algorithms.strategies.swing_trend_following import SwingTrendFollowingStrategy
 from trading_algorithms.strategies.target_rebalance import TargetRebalanceStrategy
+from trading_algorithms.strategies.volatility_contraction_breakout import VolatilityContractionBreakoutStrategy
 
 STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
+    # Core 5 strategies
     IntradayMarketReactiveStrategy.strategy_id: IntradayMarketReactiveStrategy,
-    IntradayMarketReactiveV2Baseline.strategy_id: IntradayMarketReactiveV2Baseline,
     OnTapQuantPicksStrategy.strategy_id: OnTapQuantPicksStrategy,
     SwingTrendFollowingStrategy.strategy_id: SwingTrendFollowingStrategy,
     ETFDualMomentumStrategy.strategy_id: ETFDualMomentumStrategy,
     TargetRebalanceStrategy.strategy_id: TargetRebalanceStrategy,
+    # Aggressive 7 expansion strategies
+    EarningsSurpriseMomentumStrategy.strategy_id: EarningsSurpriseMomentumStrategy,
+    OpeningRangeBreakoutStrategy.strategy_id: OpeningRangeBreakoutStrategy,
+    ShortTermMeanReversionStrategy.strategy_id: ShortTermMeanReversionStrategy,
+    RelativeStrengthRotationStrategy.strategy_id: RelativeStrengthRotationStrategy,
+    VolatilityContractionBreakoutStrategy.strategy_id: VolatilityContractionBreakoutStrategy,
+    EventDrivenMomentumStrategy.strategy_id: EventDrivenMomentumStrategy,
+    BearMarketTacticalStrategy.strategy_id: BearMarketTacticalStrategy,
+    # Comparison-only v2 baseline
+    IntradayMarketReactiveV2Baseline.strategy_id: IntradayMarketReactiveV2Baseline,
 }
 
 
@@ -34,7 +51,7 @@ def get_strategy(strategy_id: str, params: dict[str, Any] | None = None) -> Base
 
 
 def list_default_strategies() -> list[BaseStrategy]:
-    """Return instances of all registered strategies (excluding comparison-only baseline)."""
+    """Return instances of all 12 registered strategies (excluding comparison-only v2 baseline)."""
     return [
         cls()
         for sid, cls in STRATEGY_REGISTRY.items()
@@ -50,6 +67,13 @@ __all__ = [
     "SwingTrendFollowingStrategy",
     "ETFDualMomentumStrategy",
     "TargetRebalanceStrategy",
+    "EarningsSurpriseMomentumStrategy",
+    "OpeningRangeBreakoutStrategy",
+    "ShortTermMeanReversionStrategy",
+    "RelativeStrengthRotationStrategy",
+    "VolatilityContractionBreakoutStrategy",
+    "EventDrivenMomentumStrategy",
+    "BearMarketTacticalStrategy",
     "STRATEGY_REGISTRY",
     "get_strategy",
     "list_default_strategies",
