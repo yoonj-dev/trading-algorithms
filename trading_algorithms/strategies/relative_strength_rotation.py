@@ -284,8 +284,32 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "top_ranked": ranked[:6], "sells": len(sell_intents), "buys": 0})
             return sell_intents
         if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries or not market_trend_ok:
+            record_diagnostic(
+                context,
+                self.strategy_id,
+                {
+                    "status": "blocked_market_or_risk_gate",
+                    "regime": regime.regime,
+                    "market_trend_ok": market_trend_ok,
+                    "top_ranked": ranked[:6],
+                    "sells": len(sell_intents),
+                    "buys": 0,
+                },
+            )
             return sell_intents
         if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+            record_diagnostic(
+                context,
+                self.strategy_id,
+                {
+                    "status": "blocked_missing_live_quotes",
+                    "regime": regime.regime,
+                    "market_trend_ok": market_trend_ok,
+                    "top_ranked": ranked[:6],
+                    "sells": len(sell_intents),
+                    "buys": 0,
+                },
+            )
             return sell_intents
 
         allocated_equity = self.strategy_allocated_equity(portfolio)

@@ -88,6 +88,16 @@ POLICY_FIELD_SPECS: tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec("capital_allocation_pct", 1.0, "float", "ratio", "Share of account equity allocated to this strategy.", "allocation", 0.05, 1.0),
     ConfigFieldSpec("priority", 10, "int", "rank", "Execution priority when sharing account risk budget (lower runs first).", "allocation", 1, 100),
     ConfigFieldSpec("risk_budget_pct", 2.0, "float", "pct", "Per-strategy open stop-loss risk budget (% of account equity).", "allocation", 0.25, 10.0),
+    ConfigFieldSpec(
+        "park_in_safe_asset",
+        True,
+        "bool",
+        "flag",
+        "Park idle/risk-off sleeve capital in T-bill safe asset (SGOV/BIL); False holds USD cash.",
+        "allocation",
+        label_ko="안전자산(단기채) 자동 파킹",
+        description_ko="비활성 시 하락·비추세 구간에서 SGOV/BIL 매수 대신 현금(USD)으로 대기합니다.",
+    ),
     # 3. Leveraged ETF target & max weight (10-15% user policy)
     ConfigFieldSpec("enable_leveraged_intraday_sleeve", False, "bool", "flag", "Enable dedicated intraday-only 2x/3x leveraged ETF sleeve.", "leveraged_etf"),
     ConfigFieldSpec("leveraged_sleeve_target_pct", 0.125, "float", "ratio", "Target leveraged ETF sleeve weight (10-15% of net equity; cash allowed when unfavorable).", "leveraged_etf", 0.05, 0.15),

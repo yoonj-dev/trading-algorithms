@@ -406,7 +406,7 @@ class BaseStrategy(ABC):
         if ms.get("is_open_extended") is False and ms.get("is_open_regular") is False:
             return False
         allow_ext_entries = bool(self.params.get("allow_extended_entries", False))
-        if not allow_ext_entries and session in ("pre_market", "after_hours", "day_market"):
+        if not allow_ext_entries and session in ("pre_market", "after_hours", "after_market", "day_market"):
             return False
         return True
 

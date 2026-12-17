@@ -27,6 +27,7 @@ class ETFDualMomentumStrategy(BaseStrategy):
     default_params: dict[str, Any] = {
         "universe": ["SPY", "QQQ", "XLK", "SMH", "XLF", "XLI", "XLV", "XLE", "XLP", "XLU", "GLD"],
         "safe_asset": "SGOV",
+        "park_in_safe_asset": True,
         "top_n": 3,
         "eval_frequency": "monthly",
         "momentum_weights": {"63": 0.34, "126": 0.33, "252": 0.33},
@@ -342,16 +343,18 @@ class ETFDualMomentumStrategy(BaseStrategy):
             return []
 
         # Resolve safe asset (primary SGOV -> fallback TLT if SGOV bars absent)
+        park_safe = bool(params.get("park_in_safe_asset", True))
         resolved_safe: str | None = None
-        for cand in (safe_asset, "TLT"):
-            c_bars = relevant_bars.get(cand)
-            if c_bars and self._valid_price(c_bars[-1].close) is not None:
-                resolved_safe = cand
-                break
-            pos = portfolio.positions.get(cand)
-            if pos and self._valid_price(pos.current_price) is not None:
-                resolved_safe = cand
-                break
+        if park_safe:
+            for cand in (safe_asset, "TLT"):
+                c_bars = relevant_bars.get(cand)
+                if c_bars and self._valid_price(c_bars[-1].close) is not None:
+                    resolved_safe = cand
+                    break
+                pos = portfolio.positions.get(cand)
+                if pos and self._valid_price(pos.current_price) is not None:
+                    resolved_safe = cand
+                    break
 
         feeds_used: list[str] = ["market_data"]
         consensus_lookup = self._build_consensus_lookup(context) if (use_consensus and etf_api_fresh) else {}
