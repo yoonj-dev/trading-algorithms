@@ -356,3 +356,174 @@ def test_multi_regime_evaluation_and_ablation_runs_cleanly():
     report = run_full_v2_vs_v3_evaluation(n_days=40, warmup_days=55, seed=42)
     assert set(report["regimes"].keys()) == {"uptrend", "downtrend", "sideways_chop", "sharp_reversal"}
     assert len(report["ablation_sharp_reversal"]) == 5
+
+
+def test_review_fixes_leveraged_eod_flatten_feed_error_and_no_double_reserve():
+    from trading_algorithms.data_quality import is_feed_fresh
+
+    # 1) Leveraged ETF mandatory EOD flatten when minutes_to_regular_close <= 15
+    now_iso = "2026-12-16T20:50:00+00:00"
+    strat = IntradayMarketReactiveStrategy(params={"strict_live_quotes": True})
+    bars = {"SPY": _make_bars(500.0), "SOXL": _make_bars(35.0)}
+    ctx = MarketContext(
+        fetched_at=now_iso,
+        market_session={"session": "regular", "minutes_to_regular_close": 10},
+        live_quotes={"SPY": 520.0, "SOXL": 38.0},
+        live_quote_details={
+            "SPY": LiveQuote(symbol="SPY", price=520.0, prev_close=515.0, as_of=now_iso),
+            "SOXL": LiveQuote(symbol="SOXL", price=38.0, prev_close=36.0, as_of=now_iso),
+        },
+    )
+    pf = PortfolioState(
+        as_of="2026-12-16",
+        cash_usd=8800.0,
+        buying_power_usd=8800.0,
+        holdings_value_usd=1200.0,
+        total_equity_usd=10000.0,
+        positions={
+            "SOXL": Position(
+                symbol="SOXL",
+                exchange="AX",
+                qty=30.0,
+                sellable_qty=30.0,
+                avg_price=37.0,
+                current_price=38.0,
+                market_value_usd=1140.0,
+                unrealized_pnl_usd=30.0,
+                owner_strategy_id="intraday_market_reactive",
+            )
+        },
+    )
+    intents = strat.generate_signals("2026-12-16", bars, pf, context=ctx)
+    sells = [it for it in intents if it.side == "sell" and it.symbol == "SOXL"]
+    assert len(sells) == 1
+    assert "leveraged_eod_flatten" in sells[0].rationale_summary
+
+    # 2) is_feed_fresh rejects status="error" and stale as_of without age_hours
+    err_ctx = MarketContext(
+        fetched_at="2026-12-16T15:30:00+00:00",
+        statuses={
+            "realtime_quotes": FeedStatus(name="realtime_quotes", status="error", source="none"),
+            "stock_api_top_picks": FeedStatus(
+                name="stock_api_top_picks", status="ok", source="stock_api", as_of="2020-01-01T00:00:00+00:00"
+            ),
+        },
+    )
+    assert is_feed_fresh(err_ctx, "realtime_quotes")[0] is False
+    assert is_feed_fresh(err_ctx, "stock_api_top_picks", max_age_hours=24.0)[0] is False
+
+    # 3) calculate_risk_based_size does not double-subtract reserved_buying_power_usd
+    pf_res = PortfolioState(
+        as_of="2026-12-16",
+        cash_usd=2000.0,
+        buying_power_usd=2000.0,
+        holdings_value_usd=8000.0,
+        total_equity_usd=10000.0,
+        reserved_buying_power_usd=1000.0,
+    )
+    sized = calculate_risk_based_size(
+        symbol="NVDA",
+        entry_price=100.0,
+        stop_price=95.0,
+        portfolio=pf_res,
+        available_buying_power=1000.0,  # already net of reserved_buying_power_usd
+        risk_per_trade_pct=1.0,
+        max_single_position_pct=0.18,
+        max_gross_exposure_pct=1.0,
+    )
+    assert sized.qty == 9.0
+
+
+def test_audit_fixes_unit_coverage_rvol_and_leveraged_caps():
+    # 1) risk_per_trade_pct default is percentage points (0.75), no silent <0.05 x100 cliff
+    strat_default = IntradayMarketReactiveStrategy()
+    assert strat_default.default_params["risk_per_trade_pct"] == 0.75
+    assert strat_default.default_params["enable_leveraged_intraday_sleeve"] is False
+
+    # 2) Coverage gate blocks buys even when context.live_quotes is non-empty if benchmark live_quote_details are stale
+    now_iso = "2026-12-16T15:30:00+00:00"
+    stale_iso = "2026-12-16T14:00:00+00:00"
+    strat = IntradayMarketReactiveStrategy(params={"strict_live_quotes": True, "upgrade_persistence": 1})
+    bars = {
+        "SPY": _make_bars(500.0, step=0.5),
+        "QQQ": _make_bars(440.0, step=0.5),
+        "IWM": _make_bars(200.0, step=0.3),
+        "NVDA": _make_bars(130.0, step=0.4),
+    }
+    stale_quotes = {
+        "SPY": LiveQuote(symbol="SPY", price=540.0, prev_close=532.0, change_pct=1.5, as_of=stale_iso),
+        "QQQ": LiveQuote(symbol="QQQ", price=482.0, prev_close=472.0, change_pct=2.1, as_of=stale_iso),
+        "IWM": LiveQuote(symbol="IWM", price=224.0, prev_close=219.0, change_pct=2.2, as_of=stale_iso),
+        "NVDA": LiveQuote(
+            symbol="NVDA",
+            price=160.0,
+            prev_close=155.0,
+            open_price=156.0,
+            vwap=158.0,
+            change_pct=3.2,
+            as_of=now_iso,
+        ),
+    }
+    ctx_stale = MarketContext(
+        fetched_at=now_iso,
+        vix=14.0,
+        live_quotes={k: v.price for k, v in stale_quotes.items()},
+        live_quote_details=stale_quotes,
+    )
+    pf = PortfolioState(
+        as_of="2026-12-16",
+        cash_usd=10000.0,
+        buying_power_usd=10000.0,
+        holdings_value_usd=0.0,
+        total_equity_usd=10000.0,
+    )
+    intents = strat.generate_signals("2026-12-16", bars, pf, context=ctx_stale)
+    assert [it for it in intents if it.side == "buy"] == []
+
+    # 3) Leveraged sleeve respects available_slots & max_sector_exposure_pct (XLK already at 35%)
+    strat_lev = IntradayMarketReactiveStrategy(
+        params={
+            "strict_live_quotes": False,
+            "enable_leveraged_intraday_sleeve": True,
+            "max_sector_exposure_pct": 0.35,
+            "upgrade_persistence": 1,
+            "universe": ["SPY", "QQQ", "IWM"],
+            "allow_sector_etf_fallback": False,
+        }
+    )
+    fresh_quotes = {
+        "SPY": LiveQuote(symbol="SPY", price=540.0, prev_close=532.0, open_price=534.0, change_pct=1.5, as_of=now_iso),
+        "QQQ": LiveQuote(symbol="QQQ", price=482.0, prev_close=472.0, open_price=474.0, change_pct=2.1, as_of=now_iso),
+        "IWM": LiveQuote(symbol="IWM", price=224.0, prev_close=219.0, open_price=220.0, change_pct=2.2, as_of=now_iso),
+        "SMH": LiveQuote(symbol="SMH", price=258.0, prev_close=252.0, open_price=253.0, change_pct=2.4, as_of=now_iso),
+        "SOXL": LiveQuote(symbol="SOXL", price=38.0, prev_close=36.5, open_price=37.0, vwap=37.5, change_pct=4.1, as_of=now_iso),
+    }
+    ctx_fresh = MarketContext(
+        fetched_at=now_iso,
+        vix=14.0,
+        live_quotes={k: v.price for k, v in fresh_quotes.items()},
+        live_quote_details=fresh_quotes,
+    )
+    pf_xlk_full = PortfolioState(
+        as_of="2026-12-16",
+        cash_usd=6500.0,
+        buying_power_usd=6500.0,
+        holdings_value_usd=3500.0,
+        total_equity_usd=10000.0,
+        positions={
+            "NVDA": Position(
+                symbol="NVDA",
+                exchange="OQ",
+                qty=25.0,
+                sellable_qty=25.0,
+                avg_price=140.0,
+                current_price=140.0,
+                market_value_usd=3500.0,
+                unrealized_pnl_usd=0.0,
+                owner_strategy_id="intraday_market_reactive",
+            )
+        },
+    )
+    bars_lev = {**bars, "SMH": _make_bars(220.0, step=0.5), "SOXL": _make_bars(30.0, step=0.1)}
+    intents_lev = strat_lev.generate_signals("2026-12-16", bars_lev, pf_xlk_full, context=ctx_fresh)
+    assert [it for it in intents_lev if it.symbol == "SOXL" and it.side == "buy"] == []

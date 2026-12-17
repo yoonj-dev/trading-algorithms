@@ -110,8 +110,9 @@ def is_feed_fresh(
     *,
     max_age_hours: float = 36.0,
     allow_missing_status: bool = True,
+    now_utc: dt.datetime | str | None = None,
 ) -> tuple[bool, str]:
-    """Check FeedStatus health and age_hours before trusting external batch recommendations."""
+    """Check FeedStatus health, age_hours, and as_of timestamp before trusting external feeds."""
     if context is None or not context.statuses:
         return (True, "no_status_metadata") if allow_missing_status else (False, "MISSING_FEED_STATUS")
 
@@ -120,12 +121,26 @@ def is_feed_fresh(
         return (True, "feed_status_not_tracked") if allow_missing_status else (False, f"MISSING_FEED:{feed_name}")
 
     status_l = str(st.status or "").strip().lower()
-    if status_l in ("offline", "missing"):
+    if status_l in ("offline", "missing", "error", "failed"):
         return False, f"FEED_{status_l.upper()}:{feed_name}"
     if status_l == "stale":
         return False, f"FEED_STALE:{feed_name}"
-    if st.age_hours is not None and float(st.age_hours) > max_age_hours:
-        return False, f"FEED_TOO_OLD:{feed_name}({float(st.age_hours):.1f}h>{max_age_hours:.1f}h)"
+
+    age_h: float | None = float(st.age_hours) if st.age_hours is not None else None
+    if age_h is None and st.as_of:
+        ts = parse_iso_utc(st.as_of)
+        ref = (
+            (parse_iso_utc(now_utc) if isinstance(now_utc, str) else now_utc)
+            or (parse_iso_utc(context.fetched_at) if context.fetched_at else None)
+            or dt.datetime.now(dt.timezone.utc)
+        )
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=dt.timezone.utc)
+        if ts is not None:
+            age_h = (ref - ts).total_seconds() / 3600.0
+
+    if age_h is not None and age_h > max_age_hours:
+        return False, f"FEED_TOO_OLD:{feed_name}({age_h:.1f}h>{max_age_hours:.1f}h)"
     return True, "healthy"
 
 

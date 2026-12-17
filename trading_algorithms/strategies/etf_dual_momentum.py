@@ -20,10 +20,10 @@ class ETFDualMomentumStrategy(BaseStrategy):
         "in downtrends and high-volatility regimes."
     )
     default_params: dict[str, Any] = {
-        "universe": ["SPY", "QQQ", "SCHD", "TLT"],
+        "universe": ["SPY", "QQQ", "XLK", "SMH", "XLF", "XLI", "XLV", "XLE", "XLP", "XLU", "GLD"],
         "safe_asset": "SGOV",
-        "top_n": 2,
-        "eval_frequency": "weekly",
+        "top_n": 3,
+        "eval_frequency": "monthly",
         "momentum_weights": {"63": 0.34, "126": 0.33, "252": 0.33},
         "abs_momentum_min_pct": 0.0,
         "use_etf_api_regime_filter": True,

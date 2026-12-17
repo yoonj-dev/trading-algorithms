@@ -72,8 +72,8 @@ def calculate_risk_based_size(
         cur_sector_val += float((pending_sector_notional or {}).get(sector, 0.0))
         sector_cap_remaining = max(0.0, sector_cap_remaining - cur_sector_val)
 
-    # 5) Available buying power cap (minus any already-reserved pending buy funds)
-    eff_bp = max(0.0, float(available_buying_power) - float(portfolio.reserved_buying_power_usd))
+    # 5) Available buying power cap (caller passes buying power already net of reserved funds)
+    eff_bp = max(0.0, float(available_buying_power))
 
     caps = [
         ("risk_budget", risk_based_notional),

@@ -47,20 +47,20 @@ def test_dec16_replay_buys_chip_leaders_and_rejects_falling_defensives():
             ]
         },
         live_quote_details={
-            "SPY": LiveQuote("SPY", price=607.02, prev_close=600.0, open_price=603.0),
-            "QQQ": LiveQuote("QQQ", price=507.40, prev_close=500.0, open_price=503.0),
-            "SMH": LiveQuote("SMH", price=250.08, prev_close=240.0, open_price=244.0),
-            "XLK": LiveQuote("XLK", price=235.06, prev_close=230.0, open_price=232.0),
-            "XLC": LiveQuote("XLC", price=102.00, prev_close=100.0, open_price=100.8),
-            "XLF": LiveQuote("XLF", price=49.70, prev_close=50.0, open_price=50.0),
-            "AMD": LiveQuote("AMD", price=131.16, prev_close=120.0, open_price=124.0),   # +9.3%
-            "ORCL": LiveQuote("ORCL", price=176.46, prev_close=170.0, open_price=172.0), # +3.8%
-            "NVDA": LiveQuote("NVDA", price=134.42, prev_close=130.0, open_price=131.5), # +3.4%
-            "AVGO": LiveQuote("AVGO", price=185.58, prev_close=180.0, open_price=182.0), # +3.1%
-            "META": LiveQuote("META", price=618.60, prev_close=600.0, open_price=606.0), # +3.1%
-            "CMCSA": LiveQuote("CMCSA", price=25.40, prev_close=26.12, open_price=26.0), # -2.76%
-            "ICE": LiveQuote("ICE", price=173.51, prev_close=178.81, open_price=178.0),  # -2.96%
-            "PDD": LiveQuote("PDD", price=86.53, prev_close=87.29, open_price=87.0),     # -0.87%
+            "SPY": LiveQuote("SPY", price=607.02, prev_close=600.0, open_price=603.0, as_of="2026-12-16T15:00:00Z"),
+            "QQQ": LiveQuote("QQQ", price=507.40, prev_close=500.0, open_price=503.0, as_of="2026-12-16T15:00:00Z"),
+            "SMH": LiveQuote("SMH", price=250.08, prev_close=240.0, open_price=244.0, as_of="2026-12-16T15:00:00Z"),
+            "XLK": LiveQuote("XLK", price=235.06, prev_close=230.0, open_price=232.0, as_of="2026-12-16T15:00:00Z"),
+            "XLC": LiveQuote("XLC", price=102.00, prev_close=100.0, open_price=100.8, as_of="2026-12-16T15:00:00Z"),
+            "XLF": LiveQuote("XLF", price=49.70, prev_close=50.0, open_price=50.0, as_of="2026-12-16T15:00:00Z"),
+            "AMD": LiveQuote("AMD", price=131.16, prev_close=120.0, open_price=124.0, as_of="2026-12-16T15:00:00Z"),   # +9.3%
+            "ORCL": LiveQuote("ORCL", price=176.46, prev_close=170.0, open_price=172.0, as_of="2026-12-16T15:00:00Z"), # +3.8%
+            "NVDA": LiveQuote("NVDA", price=134.42, prev_close=130.0, open_price=131.5, as_of="2026-12-16T15:00:00Z"), # +3.4%
+            "AVGO": LiveQuote("AVGO", price=185.58, prev_close=180.0, open_price=182.0, as_of="2026-12-16T15:00:00Z"), # +3.1%
+            "META": LiveQuote("META", price=618.60, prev_close=600.0, open_price=606.0, as_of="2026-12-16T15:00:00Z"), # +3.1%
+            "CMCSA": LiveQuote("CMCSA", price=25.40, prev_close=26.12, open_price=26.0, as_of="2026-12-16T15:00:00Z"), # -2.76%
+            "ICE": LiveQuote("ICE", price=173.51, prev_close=178.81, open_price=178.0, as_of="2026-12-16T15:00:00Z"),  # -2.96%
+            "PDD": LiveQuote("PDD", price=86.53, prev_close=87.29, open_price=87.0, as_of="2026-12-16T15:00:00Z"),     # -0.87%
         },
     )
     portfolio = PortfolioState(

@@ -39,6 +39,15 @@ from trading_algorithms.strategies.intraday_market_reactive import (
     IntradayMarketReactiveStrategy,
     IntradayMarketReactiveV2Baseline,
 )
+from trading_algorithms.universe import is_leveraged_etf
+
+# Realistic Meritz Super365 US equity cost presets (per-side commission + spread + slippage + sell-side SEC/TAF)
+MERITZ_COST_PRESETS: dict[str, dict[str, float]] = {
+    "meritz_2027_prime_gt10b": {"fee_bps": 2.0, "spread_bps": 4.0, "slippage_bps": 3.0, "sell_sec_bps": 0.206},
+    "meritz_2027_prime_1_10b": {"fee_bps": 4.0, "spread_bps": 4.0, "slippage_bps": 3.0, "sell_sec_bps": 0.206},
+    "meritz_basic_007": {"fee_bps": 7.0, "spread_bps": 4.0, "slippage_bps": 3.0, "sell_sec_bps": 0.206},
+    "conservative_stress": {"fee_bps": 10.0, "spread_bps": 6.0, "slippage_bps": 5.0, "sell_sec_bps": 0.206},
+}
 
 
 @dataclass
@@ -325,13 +334,24 @@ def run_strategy_backtest(
                 pos.peak_price = max(pos.peak_price or q.price, q.price)
 
         holdings_val = sum(p.market_value_usd for p in positions.values())
-        acct_risk = AccountRiskState(daily_realized_pnl_pct=0.0, daily_trade_count=0)
+        cur_equity = cash + holdings_val
+        unreal_pnl_pct = (
+            (sum(p.unrealized_pnl_usd for p in positions.values()) / cur_equity) * 100.0
+            if cur_equity > 0
+            else 0.0
+        )
+        acct_risk = AccountRiskState(
+            daily_realized_pnl_pct=0.0,
+            daily_unrealized_pnl_pct=round(unreal_pnl_pct, 4),
+            daily_trade_count=0,
+            stopped_out_today=set(),
+        )
         portfolio = PortfolioState(
             as_of=d_str,
             cash_usd=cash,
             buying_power_usd=cash,
             holdings_value_usd=holdings_val,
-            total_equity_usd=cash + holdings_val,
+            total_equity_usd=cur_equity,
             positions=positions,
             account_risk=acct_risk,
         )
@@ -400,20 +420,53 @@ def run_strategy_backtest(
                 total_traded_notional += gross
                 trade_count += 1
                 init_sl = it.indicators.get("stop_loss") if isinstance(it.indicators, dict) else None
-                positions[sym] = Position(
-                    symbol=sym,
-                    exchange=it.exchange,
-                    qty=float(eff_qty),
-                    sellable_qty=float(eff_qty),
-                    avg_price=exec_px,
-                    current_price=exec_px,
-                    market_value_usd=gross,
-                    unrealized_pnl_usd=0.0,
-                    entry_date=d_str,
-                    peak_price=exec_px,
-                    owner_strategy_id=strategy.strategy_id,
-                    initial_stop_loss=float(init_sl) if init_sl is not None else None,
-                )
+                existing = positions.get(sym)
+                if existing is not None and existing.qty > 0:
+                    new_qty = existing.qty + float(eff_qty)
+                    existing.avg_price = (
+                        ((existing.qty * existing.avg_price) + (float(eff_qty) * exec_px)) / new_qty
+                    )
+                    existing.qty = new_qty
+                    existing.sellable_qty = existing.sellable_qty + float(eff_qty)
+                    existing.current_price = exec_px
+                    existing.market_value_usd = new_qty * exec_px
+                    existing.unrealized_pnl_usd = (exec_px - existing.avg_price) * new_qty
+                    existing.peak_price = max(existing.peak_price or exec_px, exec_px)
+                    if init_sl is not None and existing.initial_stop_loss is None:
+                        existing.initial_stop_loss = float(init_sl)
+                else:
+                    positions[sym] = Position(
+                        symbol=sym,
+                        exchange=it.exchange,
+                        qty=float(eff_qty),
+                        sellable_qty=float(eff_qty),
+                        avg_price=exec_px,
+                        current_price=exec_px,
+                        market_value_usd=gross,
+                        unrealized_pnl_usd=0.0,
+                        entry_date=d_str,
+                        peak_price=exec_px,
+                        owner_strategy_id=strategy.strategy_id,
+                        initial_stop_loss=float(init_sl) if init_sl is not None else None,
+                    )
+
+        # Mandatory EOD flatten for any leveraged intraday ETF held at close
+        for lev_sym in [s for s in list(positions.keys()) if is_leveraged_etf(s)]:
+            pos = positions.pop(lev_sym)
+            eod_bar = next((b for b in dataset.market_data.get(lev_sym, []) if b.date == d_str), None)
+            eod_px = eod_bar.close if eod_bar is not None else pos.current_price
+            lev_spread = half_spread_rate * 1.5
+            lev_slip = slip_rate * 1.5
+            exec_px = eod_px * (1.0 - lev_spread - lev_slip)
+            gross = pos.qty * exec_px
+            comm = gross * comm_rate
+            total_commission += comm
+            total_spread += pos.qty * eod_px * lev_spread
+            total_slippage += pos.qty * eod_px * lev_slip
+            total_traded_notional += gross
+            cash += (gross - comm)
+            trade_pnls.append((exec_px - pos.avg_price) * pos.qty - comm)
+            trade_count += 1
 
         eod_holdings = 0.0
         for sym, pos in positions.items():

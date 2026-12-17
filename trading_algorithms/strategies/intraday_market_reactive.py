@@ -110,10 +110,12 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         "min_order_usd": 25.0,
         # P0 Live-trading safety switches
         "strict_live_quotes": True,
+        "require_quote_timestamp": True,
         "max_quote_age_seconds": 180.0,
         "min_live_coverage_ratio": 0.50,
         "use_unsettled_sell_proceeds": False,
         "enforce_position_ownership": True,
+        "strict_position_ownership": False,
         "enforce_feed_freshness": True,
         "max_external_feed_age_hours": 24.0,
         # P1 Anti-chasing entry confirmation thresholds
@@ -131,20 +133,21 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         "max_atr_extension": 2.5,
         "min_risk_reward": 1.5,
         "min_sma20_ratio": 0.97,
-        # P1 Risk-budget sizing & exposure caps
+        # P1 Risk-budget sizing & exposure caps (risk_per_trade_pct is in percentage points: 0.75 = 0.75%)
         "use_risk_based_sizing": True,
-        "risk_per_trade_pct": 0.0075,
+        "risk_per_trade_pct": 0.75,
         "max_single_position_pct": 0.18,
         "max_sector_exposure_pct": 0.35,
         "max_gross_exposure_pct": 0.95,
-        # Dedicated Leveraged Intraday Sleeve (10-15% total equity cap, RISK_ON_TREND only, same-day only)
-        "enable_leveraged_intraday_sleeve": True,
+        # Dedicated Leveraged Intraday Sleeve (opt-in; 10-15% total equity cap, RISK_ON_TREND only, same-day only)
+        "enable_leveraged_intraday_sleeve": False,
         "leveraged_etfs": list(LEVERAGED_INTRADAY_ETFS.keys()),
         "leveraged_sleeve_target_pct": 0.125,
         "max_leveraged_exposure_pct": 0.15,
         "leveraged_hard_stop_pct": 2.5,
         "leveraged_trailing_stop_pct": 1.2,
         "leveraged_take_profit_pct": 6.0,
+        "leveraged_eod_flatten_minutes": 15,
         # P1 Exit / risk protection thresholds
         "hard_stop_pct": 3.5,
         "atr_stop_mult": 1.5,
@@ -196,9 +199,10 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
     def _is_owned_by_strategy(self, owner_strategy_id: str | None) -> bool:
         if not bool(self.params.get("enforce_position_ownership", True)):
             return True
-        if owner_strategy_id is None or str(owner_strategy_id).strip() == "":
-            return True
-        return str(owner_strategy_id).strip() == self.strategy_id
+        owner = str(owner_strategy_id or "").strip()
+        if not owner:
+            return not bool(self.params.get("strict_position_ownership", False))
+        return owner == self.strategy_id
 
     def _compute_dynamic_stop(
         self,
@@ -346,7 +350,18 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             tp_level = round_us_tick(ref_entry * (1.0 + eff_tp_pct / 100.0))
 
             exit_reasons: list[str] = []
-            if price <= stop_level:
+            sess = context.market_session if (context and isinstance(context.market_session, dict)) else {}
+            mins_to_close = sess.get("minutes_to_regular_close")
+            lev_flatten_mins = max(1, int(params.get("leveraged_eod_flatten_minutes", 15)))
+            is_lev_eod_flatten = is_leveraged_etf(sym) and (
+                sess.get("session") == "after_market"
+                or (mins_to_close is not None and int(mins_to_close) <= lev_flatten_mins)
+            )
+            if is_lev_eod_flatten:
+                exit_reasons.append(
+                    f"leveraged_eod_flatten(session={sess.get('session')}, mins_to_close={mins_to_close})"
+                )
+            elif price <= stop_level:
                 tag = "trailing_stop" if trailing_active else "stop_loss"
                 exit_reasons.append(f"{tag}(px={price:.2f}<={stop_level:.2f}, peak={peak_price:.2f})")
             elif price >= tp_level:
@@ -435,16 +450,17 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             ):
                 return sell_intents
 
-        if effective_strict_live and context is not None:
+        req_ts = bool(params.get("require_quote_timestamp", True)) and effective_strict_live
+        if effective_strict_live and context is not None and context.live_quote_details:
             ok_cov, _cov_meta = has_sufficient_live_coverage(
                 list(BENCHMARK_ETFS),
                 context,
                 now_utc=context.fetched_at or None,
                 min_valid_ratio=float(params.get("min_live_coverage_ratio", 0.50)),
                 max_age_seconds=max_quote_age,
-                require_timestamp=False,
+                require_timestamp=req_ts,
             )
-            if not ok_cov and not context.live_quotes:
+            if not ok_cov:
                 return sell_intents
 
         base_max_pos = max(1, int(params.get("max_positions", 5)))
@@ -550,7 +566,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     now_utc=(context.fetched_at or None) if context else None,
                     max_age_seconds=max_quote_age,
                     max_spread_bps=max_spread_bps,
-                    require_timestamp=False,
+                    require_timestamp=req_ts,
                 )
                 if not q_res.valid:
                     continue
@@ -591,10 +607,29 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             if sma20 is not None and price < sma20 * min_sma20_ratio:
                 continue
 
-            rvol = compute_rvol(
-                detail.volume if detail is not None else None,
-                bars,
-                avg_daily_volume=detail.avg_daily_volume if detail is not None else None,
+            sess_info = context.market_session if (context and isinstance(context.market_session, dict)) else {}
+            sess_frac = 1.0
+            if sess_info.get("session") == "regular" and sess_info.get("minutes_to_regular_close") is not None:
+                try:
+                    mins_left = float(sess_info["minutes_to_regular_close"])
+                    sess_frac = max(0.10, min(1.0, (390.0 - mins_left) / 390.0))
+                except (TypeError, ValueError):
+                    sess_frac = 1.0
+            # Single-exchange IEX feeds (~2.5% US share) cannot be compared against consolidated ADV
+            is_iex_partial_vol = bool(
+                detail is not None
+                and str(detail.source or "").lower() in ("alpaca_iex", "alpaca_iex_mid", "tiingo_iex")
+                and detail.avg_daily_volume is None
+            )
+            rvol = (
+                None
+                if is_iex_partial_vol
+                else compute_rvol(
+                    detail.volume if detail is not None else None,
+                    bars,
+                    avg_daily_volume=detail.avg_daily_volume if detail is not None else None,
+                    session_fraction_elapsed=sess_frac,
+                )
             )
             if rvol is not None and rvol < min_rvol:
                 continue
@@ -709,8 +744,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             sec_etf = cand["sector_etf"]
 
             if use_risk_sizing:
-                raw_rpt = float(params.get("risk_per_trade_pct", 0.75))
-                rpt_pct = raw_rpt * 100.0 if raw_rpt < 0.05 else raw_rpt
+                rpt_pct = max(0.05, min(5.0, float(params.get("risk_per_trade_pct", 0.75))))
                 sized = calculate_risk_based_size(
                     symbol=sym,
                     entry_price=price,
@@ -793,21 +827,34 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             if sec_etf:
                 pending_sector_usd[sec_etf] = pending_sector_usd.get(sec_etf, 0.0) + (qty * price)
 
-        # 3) DEDICATED LEVERAGED INTRADAY SLEEVE (SOXL/TQQQ etc., 10-15% equity hard cap, RISK_ON_TREND only)
+        # 3) DEDICATED LEVERAGED INTRADAY SLEEVE (opt-in; SOXL/TQQQ etc., 10-15% equity hard cap, RISK_ON_TREND only)
+        sess_for_lev = context.market_session if (context and isinstance(context.market_session, dict)) else {}
+        lev_mins_left = sess_for_lev.get("minutes_to_regular_close")
+        lev_eod_cutoff = max(1, int(params.get("leveraged_eod_flatten_minutes", 15)))
+        lev_near_close = (
+            sess_for_lev.get("session") == "after_market"
+            or (lev_mins_left is not None and int(lev_mins_left) <= lev_eod_cutoff)
+        )
         if (
-            bool(params.get("enable_leveraged_intraday_sleeve", True))
+            bool(params.get("enable_leveraged_intraday_sleeve", False))
             and regime.regime == "RISK_ON_TREND"
+            and not lev_near_close
+            and len(buy_intents) < available_slots
             and projected_bp >= min_order_usd
         ):
             max_lev_pct = min(0.15, max(0.0, float(params.get("max_leveraged_exposure_pct", 0.15))))
             target_lev_pct = min(max_lev_pct, max(0.05, float(params.get("leveraged_sleeve_target_pct", 0.125))))
+            max_gross_pct = max(0.0, float(params.get("max_gross_exposure_pct", 0.95)))
+            max_sec_pct = max(0.05, float(params.get("max_sector_exposure_pct", 0.35)))
+            cur_holdings_usd = sum(max(0.0, float(pos.market_value_usd)) for pos in portfolio.positions.values())
+            gross_headroom_usd = max(0.0, total_equity * max_gross_pct - cur_holdings_usd - pending_gross_usd)
             cur_lev_usd = sum(
                 float(pos.market_value_usd or (pos.qty * pos.current_price))
                 for p_sym, pos in portfolio.positions.items()
                 if is_leveraged_etf(p_sym) and float(pos.qty) > 0
             )
             lev_headroom_usd = max(0.0, total_equity * max_lev_pct - cur_lev_usd)
-            lev_budget_usd = min(lev_headroom_usd, total_equity * target_lev_pct, projected_bp)
+            lev_budget_usd = min(lev_headroom_usd, total_equity * target_lev_pct, gross_headroom_usd, projected_bp)
 
             if lev_budget_usd >= min_order_usd:
                 lev_candidates: list[dict[str, Any]] = []
@@ -822,7 +869,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                             now_utc=(context.fetched_at or None) if context else None,
                             max_age_seconds=max_quote_age,
                             max_spread_bps=max_spread_bps,
-                            require_timestamp=False,
+                            require_timestamp=req_ts,
                         )
                         if not q_res.valid:
                             continue
@@ -865,12 +912,23 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                 lev_candidates.sort(key=lambda c: (-c["day_chg"], c["symbol"]))
                 if lev_candidates:
                     top_lev = lev_candidates[0]
+                    l_sym = top_lev["symbol"]
+                    l_sec = get_ticker_gics_sector(l_sym)
+                    sec_headroom_usd = total_equity * max_sec_pct
+                    if l_sec is not None:
+                        cur_l_sec = sum(
+                            max(0.0, float(p.market_value_usd))
+                            for p_s, p in portfolio.positions.items()
+                            if get_ticker_gics_sector(p_s) == l_sec
+                        ) + float(pending_sector_usd.get(l_sec, 0.0))
+                        sec_headroom_usd = max(0.0, sec_headroom_usd - cur_l_sec)
+                    eff_lev_budget = min(lev_budget_usd, sec_headroom_usd)
                     l_px = float(top_lev["price"])
                     l_sl_pct = float(params.get("leveraged_hard_stop_pct", 2.5))
                     l_tp_pct = float(params.get("leveraged_take_profit_pct", 6.0))
                     l_sl = round_us_tick(l_px * (1.0 - l_sl_pct / 100.0))
                     l_tp = round_us_tick(l_px * (1.0 + l_tp_pct / 100.0))
-                    l_qty = float(math.floor(lev_budget_usd / (l_px * (1.0 + buffer_rate))))
+                    l_qty = float(math.floor(eff_lev_budget / (l_px * (1.0 + buffer_rate))))
                     if l_qty >= 1.0 and (l_qty * l_px) >= min_order_usd:
                         buy_intents.append(
                             self.build_intent(

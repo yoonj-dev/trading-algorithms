@@ -125,8 +125,16 @@ def is_us_early_close(date_et: dt.date) -> bool:
     return date_et in us_early_close_dates(date_et.year)
 
 
-def get_us_session(now_et: dt.datetime | None = None) -> dict[str, Any]:
-    """Classify current US equity session (DST-aware, holiday-aware, early-close-aware)."""
+def get_us_session(
+    now_et: dt.datetime | None = None,
+    *,
+    broker_after_close_kst: dt.time | None = dt.time(8, 40),
+) -> dict[str, Any]:
+    """Classify current US equity session (DST-aware, holiday-aware, early-close-aware).
+
+    Pass `broker_after_close_kst=None` for pure NYSE/NASDAQ 20:00 ET extended hours,
+    or keep the default `08:40 KST` cutoff for Korean broker after-market order windows.
+    """
     if now_et is None:
         et_dt = dt.datetime.now(NY_TZ)
     elif now_et.tzinfo is None:
@@ -191,13 +199,12 @@ def get_us_session(now_et: dt.datetime | None = None) -> dict[str, Any]:
             "et_time": et_dt.isoformat(),
             "kst_time": kst_dt.isoformat(),
         }
-    if (
-        reg_close_time <= t < after_close_time
-        and (
-            early_close
-            or (kst_dt.date() > et_dt.date() and kst_dt.time() < dt.time(8, 40))
-        )
-    ):
+    broker_after_ok = (
+        True
+        if broker_after_close_kst is None
+        else (early_close or (kst_dt.date() > et_dt.date() and kst_dt.time() < broker_after_close_kst))
+    )
+    if reg_close_time <= t < after_close_time and broker_after_ok:
         return {
             "session": "after_market",
             "is_open_regular": False,
