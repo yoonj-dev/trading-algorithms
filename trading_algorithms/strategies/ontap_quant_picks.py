@@ -5,7 +5,12 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from trading_algorithms.data_quality import is_feed_fresh, validate_live_quote
+from trading_algorithms.data_quality import (
+    effective_quant_pick_score,
+    evaluate_why_catalyst,
+    is_feed_fresh,
+    validate_live_quote,
+)
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_sma, count_trading_days_since
@@ -41,7 +46,15 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         "multi_horizon_bonus": 4.0,
         "use_smart_money_bonus": True,
         "smart_money_bonus_pts": 5.0,
-        "max_external_bonus_pts": 8.0,
+        "max_external_bonus_pts": 10.0,
+        "min_data_quality_score": 65.0,
+        "require_rrr_gate": True,
+        "use_challenger_confirmation": True,
+        "challenger_bonus_pts": 3.5,
+        "use_why_catalyst_bonus": True,
+        "why_catalyst_bonus_pts": 4.0,
+        "avoid_why_negative_catalyst": True,
+        "max_why_age_hours": 36.0,
         "max_positions": 5,
         "position_size_pct": 0.14,
         "min_holding_days": 1,
@@ -79,6 +92,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         *,
         enforce_freshness: bool = True,
         max_feed_age_hours: float = 24.0,
+        min_data_quality_score: float = 65.0,
+        require_rrr_gate: bool = True,
     ) -> dict[str, dict[str, Any]]:
         merged: dict[str, dict[str, Any]] = {}
         if context is None or not context.top_picks:
@@ -92,14 +107,21 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             if not isinstance(items, list):
                 continue
             for item in items:
-                if not isinstance(item, dict) or not bool(item.get("passed_gate", False)):
+                if not isinstance(item, dict):
+                    continue
+                ok, eff_score = effective_quant_pick_score(
+                    item,
+                    min_quant_score,
+                    min_data_quality_score=min_data_quality_score,
+                    require_rrr_gate=require_rrr_gate,
+                )
+                if not ok:
                     continue
                 sym = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
                 if not sym:
                     continue
-                score = _safe_float(item.get("score"))
-                if score is None or score < min_quant_score:
-                    continue
+                raw_score = _safe_float(item.get("score"))
+                score = eff_score
 
                 ref = item.get("reference_levels") if isinstance(item.get("reference_levels"), dict) else {}
                 entry_ref = _safe_float(ref.get("entry_reference")) or _safe_float(item.get("entry_reference"))
@@ -110,12 +132,21 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                 entry_range = ref.get("entry_range") if isinstance(ref.get("entry_range"), list) else None
                 chasing_risk = str(item.get("chasing_risk") or "").strip().upper()
                 strategy_tag = str(item.get("strategy_tag") or "").strip()
+                dq_score = _safe_float(item.get("data_quality_score"))
+                quality_status = str(item.get("quality_status") or "").strip().upper()
+                catalyst_type = str(item.get("catalyst_type") or "").strip()
+                catalyst_summary = str(item.get("catalyst_summary") or "").strip()
+                entry_type = str(ref.get("entry_type") or item.get("entry_type") or "").strip()
+                model_version = str(item.get("model_version") or "champion-v1").strip()
+                action_signal = str(item.get("action_signal") or "").strip().upper()
+                challenger_v2 = item.get("challenger_v2") if isinstance(item.get("challenger_v2"), dict) else None
 
                 existing = merged.get(sym)
                 if existing is None:
                     merged[sym] = {
                         "symbol": sym,
                         "best_score": score,
+                        "raw_score": raw_score if raw_score is not None else score,
                         "horizons_matched": [horizon],
                         "entry_reference": entry_ref,
                         "entry_range": entry_range,
@@ -125,12 +156,23 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                         "price": price,
                         "chasing_risk": chasing_risk,
                         "strategy_tag": strategy_tag,
+                        "data_quality_score": dq_score,
+                        "quality_status": quality_status,
+                        "catalyst_type": catalyst_type,
+                        "catalyst_summary": catalyst_summary,
+                        "entry_type": entry_type,
+                        "model_version": model_version,
+                        "action_signal": action_signal,
+                        "challenger_v2": challenger_v2,
                     }
                 else:
                     if horizon not in existing["horizons_matched"]:
                         existing["horizons_matched"].append(horizon)
+                    if challenger_v2 and not existing.get("challenger_v2"):
+                        existing["challenger_v2"] = challenger_v2
                     if score > existing["best_score"]:
                         existing["best_score"] = score
+                        existing["raw_score"] = raw_score if raw_score is not None else score
                         for k, v in (
                             ("entry_reference", entry_ref),
                             ("entry_range", entry_range),
@@ -140,6 +182,13 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                             ("price", price),
                             ("chasing_risk", chasing_risk),
                             ("strategy_tag", strategy_tag),
+                            ("data_quality_score", dq_score),
+                            ("quality_status", quality_status),
+                            ("catalyst_type", catalyst_type),
+                            ("catalyst_summary", catalyst_summary),
+                            ("entry_type", entry_type),
+                            ("model_version", model_version),
+                            ("action_signal", action_signal),
                         ):
                             if v is not None and v != "":
                                 existing[k] = v
@@ -161,7 +210,15 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         multi_horizon_bonus = float(params.get("multi_horizon_bonus", 4.0))
         use_smart_money_bonus = bool(params.get("use_smart_money_bonus", True))
         smart_money_bonus_pts = float(params.get("smart_money_bonus_pts", 5.0))
-        max_external_bonus = float(params.get("max_external_bonus_pts", 8.0))
+        max_external_bonus = float(params.get("max_external_bonus_pts", 10.0))
+        min_data_quality_score = float(params.get("min_data_quality_score", 65.0))
+        require_rrr_gate = bool(params.get("require_rrr_gate", True))
+        use_challenger_conf = bool(params.get("use_challenger_confirmation", True))
+        challenger_bonus_pts = float(params.get("challenger_bonus_pts", 3.5))
+        use_why_bonus = bool(params.get("use_why_catalyst_bonus", True))
+        why_bonus_pts = float(params.get("why_catalyst_bonus_pts", 4.0))
+        avoid_why_neg = bool(params.get("avoid_why_negative_catalyst", True))
+        max_why_age_hours = float(params.get("max_why_age_hours", 36.0))
         max_positions = max(1, int(params.get("max_positions", 5)))
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.14)))
         min_holding_days = max(0, int(params.get("min_holding_days", 1)))
@@ -191,6 +248,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             min_quant_score,
             enforce_freshness=enforce_freshness,
             max_feed_age_hours=max_feed_age_hours,
+            min_data_quality_score=min_data_quality_score,
+            require_rrr_gate=require_rrr_gate,
         )
 
         sell_intents: list[OrderIntent] = []
@@ -412,11 +471,44 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                 if hi is not None and hi > 0 and close > hi * 1.01:
                     continue
 
+            # Challenger v2 pullback discipline: avoid chasing above entry_reference
+            chal_meta = pick.get("challenger_v2") if isinstance(pick.get("challenger_v2"), dict) else None
+            eff_action = str(
+                pick.get("action_signal")
+                or (chal_meta.get("action_signal") if chal_meta else "")
+                or ""
+            ).strip().upper()
+            entry_ref_val = _safe_float(pick.get("entry_reference"))
+            if (
+                eff_action in ("WAIT_FOR_PULLBACK", "BUY_ON_PULLBACK")
+                and entry_ref_val is not None
+                and entry_ref_val > 0
+                and close > entry_ref_val * 1.005
+            ):
+                continue
+
+            # Why-Stock catalyst evaluation (graceful when absent/stale)
+            why_info = evaluate_why_catalyst(context, sym, max_age_hours=max_why_age_hours)
+            if avoid_why_neg and why_info["is_negative_catalyst"] and (day_chg is None or day_chg < 1.0):
+                continue
+
             horizons_matched = list(pick["horizons_matched"])
             mh_bonus = multi_horizon_bonus if len(horizons_matched) >= 2 else 0.0
             sm_hit = bool(use_smart_money_bonus and sm_fresh and context and context.smart_money.get(sym))
             sm_bonus = smart_money_bonus_pts if sm_hit else 0.0
-            total_ext_bonus = min(max_external_bonus, mh_bonus + sm_bonus)
+            chal_hit = bool(
+                use_challenger_conf
+                and chal_meta is not None
+                and bool(chal_meta.get("confirmed", False))
+                and str(chal_meta.get("action_signal") or "").strip().upper() == "ACCUMULATE"
+            )
+            chal_bonus = challenger_bonus_pts if chal_hit else 0.0
+            why_hit = bool(use_why_bonus and why_info["is_positive_catalyst"])
+            why_bonus = (
+                why_bonus_pts if (why_hit and why_info["confidence"] == "high")
+                else (round(why_bonus_pts * 0.625, 2) if why_hit else 0.0)
+            )
+            total_ext_bonus = min(max_external_bonus, mh_bonus + sm_bonus + chal_bonus + why_bonus)
             intraday_bonus = max(0.0, min(6.0, day_chg * 1.5)) if day_chg is not None else 0.0
             composite_score = float(pick["best_score"]) + total_ext_bonus + intraday_bonus
 
@@ -425,6 +517,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                 feeds.append("market_data")
             if sm_hit:
                 feeds.append("alpha_on_tap")
+            if why_hit:
+                feeds.append("why_stock")
             if has_live:
                 feeds.append("live_quotes")
 
@@ -435,6 +529,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     "day_chg": day_chg,
                     "composite_score": composite_score,
                     "best_score": float(pick["best_score"]),
+                    "raw_score": float(pick.get("raw_score", pick["best_score"])),
                     "horizons_matched": horizons_matched,
                     "entry_reference": pick.get("entry_reference"),
                     "entry_range": entry_range,
@@ -443,6 +538,10 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     "risk_reward_ratio": round(float(live_rrr), 2) if live_rrr is not None else None,
                     "chasing_risk": pick.get("chasing_risk") or "UNKNOWN",
                     "strategy_tag": pick.get("strategy_tag") or "",
+                    "data_quality_score": pick.get("data_quality_score"),
+                    "model_version": pick.get("model_version") or "champion-v1",
+                    "challenger_confirmed": chal_hit,
+                    "why_catalyst": why_info.get("headline") if why_hit else None,
                     "smart_money_hit": sm_hit,
                     "feeds": feeds,
                 }
@@ -463,6 +562,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             exch = self.resolve_exchange(sym, context)
             hz_txt = "+".join(cand["horizons_matched"])
             sm_txt = " +smart_money" if cand["smart_money_hit"] else ""
+            chal_txt = " +challenger" if cand.get("challenger_confirmed") else ""
+            why_txt = " +why" if cand.get("why_catalyst") else ""
             day_txt = f" day={cand['day_chg']:+.2f}%" if cand["day_chg"] is not None else ""
             buy_intents.append(
                 OrderIntent(
@@ -474,11 +575,11 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     order_type="01",
                     limit_price=round(close, 4),
                     rationale_summary=(
-                        f"On Tap quant pick {sym} ({hz_txt}, score={cand['best_score']:.1f}"
-                        f"{sm_txt}{day_txt}, regime={regime.regime})"
+                        f"On Tap quant pick {sym} ({hz_txt}, score={cand['raw_score']:.1f}"
+                        f"{sm_txt}{chal_txt}{why_txt}{day_txt}, regime={regime.regime})"
                     ),
                     indicators={
-                        "quant_score": round(cand["best_score"], 2),
+                        "quant_score": round(cand["raw_score"], 2),
                         "composite_score": round(cand["composite_score"], 2),
                         "horizons": cand["horizons_matched"],
                         "intraday_change_pct": cand["day_chg"],
@@ -490,6 +591,10 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                         "risk_reward_ratio": cand["risk_reward_ratio"],
                         "chasing_risk": cand["chasing_risk"],
                         "strategy_tag": cand["strategy_tag"],
+                        "data_quality_score": cand.get("data_quality_score"),
+                        "model_version": cand.get("model_version"),
+                        "challenger_confirmed": cand.get("challenger_confirmed", False),
+                        "why_catalyst": cand.get("why_catalyst"),
                         "smart_money_hit": cand["smart_money_hit"],
                         "close": round(close, 4),
                         "holding_horizon": self.holding_horizon,

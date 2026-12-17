@@ -176,6 +176,8 @@ class MarketContext:
     news_events: list[dict[str, Any]] = field(default_factory=list)
     fundamentals_by_ticker: dict[str, dict[str, Any]] = field(default_factory=dict)
     strategy_diagnostics: dict[str, dict[str, Any]] = field(default_factory=dict)
+    top_picks_meta: dict[str, Any] = field(default_factory=dict)
+    why_stock_by_ticker: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

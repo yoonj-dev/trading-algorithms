@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from trading_algorithms.data_quality import effective_quant_pick_score, evaluate_why_catalyst
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import (
@@ -56,6 +57,10 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         "require_above_sma50": False,
         "min_slot_usd": 800.0,
         "use_quant_bonus": True,
+        "use_why_catalyst_bonus": True,
+        "avoid_why_negative_catalyst": True,
+        "expand_universe_from_feeds": True,
+        "max_feed_universe_additions": 12,
         "enforce_position_ownership": True,
         "use_unsettled_sell_proceeds": False,
     }
@@ -125,16 +130,40 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             if math.isfinite(vix_val) and vix_val >= vix_max_entry:
                 market_trend_ok = False
 
-        # Quant bonus lookup
+        # Quant bonus lookup + optional dynamic universe expansion from top_picks & why-stock
+        use_why_bonus = bool(params.get("use_why_catalyst_bonus", True))
+        avoid_why_neg = bool(params.get("avoid_why_negative_catalyst", True))
+        expand_from_feeds = bool(params.get("expand_universe_from_feeds", True))
+        max_feed_add = max(0, int(params.get("max_feed_universe_additions", 12)))
+
         quant_scores: dict[str, float] = {}
         if use_quant and context and context.top_picks:
             for hz in ("short_term", "mid_term", "overall"):
                 for item in context.top_picks.get(hz, []) or []:
-                    if isinstance(item, dict) and item.get("passed_gate"):
+                    if not isinstance(item, dict):
+                        continue
+                    ok, eff_sc = effective_quant_pick_score(item, 78.0)
+                    if ok:
                         t = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
-                        sc = self._finite_float(item.get("score"), 0.0)
-                        if t and sc > quant_scores.get(t, 0.0):
-                            quant_scores[t] = sc
+                        if t and eff_sc > quant_scores.get(t, 0.0):
+                            quant_scores[t] = eff_sc
+
+        if expand_from_feeds and use_quant and context and max_feed_add > 0:
+            seen_u = set(universe)
+            feed_extras: list[tuple[float, str]] = []
+            for t, sc in quant_scores.items():
+                if t not in seen_u and sc >= 85.0 and len(market_data.get(t) or []) >= 22:
+                    feed_extras.append((sc, t))
+            for t, w_item in (context.why_stock_by_ticker or {}).items():
+                tu = str(t).strip().upper()
+                if tu not in seen_u and isinstance(w_item, dict) and len(market_data.get(tu) or []) >= 22:
+                    wi = evaluate_why_catalyst(context, tu)
+                    if wi["is_positive_catalyst"]:
+                        feed_extras.append((80.0 + min(20.0, wi["trigger_score"] / 20.0), tu))
+            for _sc, tu in sorted(feed_extras, reverse=True)[:max_feed_add]:
+                if tu not in seen_u:
+                    universe.append(tu)
+                    seen_u.add(tu)
 
         # Rank all universe candidates
         ranked: list[dict[str, Any]] = []
@@ -182,12 +211,16 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             sma50_raw = calc_sma(bars, 50)
             sma50 = sma50_raw if (sma50_raw is not None and math.isfinite(sma50_raw)) else None
             q_bonus = min(10.0, max(0.0, (quant_scores.get(sym, 0.0) - 80.0) * 0.5))
+            why_info = evaluate_why_catalyst(context, sym)
+            why_pos = bool(use_why_bonus and why_info["is_positive_catalyst"])
+            why_bonus = 3.5 if why_pos else 0.0
             rs_composite = (
                 (rs5 * 0.20 + rs10 * 0.25 + rs20 * 0.35 + rs60 * 0.20) * 2.5
                 + sec_mom20 * 0.8
                 + max(0.0, high_prox - 0.85) * 100.0
                 + max(0.0, min(2.0, vol_surge) - 1.0) * 10.0
                 + q_bonus
+                + why_bonus
                 + 40.0
             )
             if not math.isfinite(rs_composite):
@@ -200,6 +233,10 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                 "vol_surge": round(vol_surge, 2), "sma20": sma20, "sma50": sma50, "atr": atr,
                 "above_sma20": bool(sma20 is None or px >= sma20),
                 "above_sma50": bool(sma50 is None or px >= sma50),
+                "quant_hit": q_bonus > 0,
+                "why_hit": why_pos,
+                "why_neg": bool(why_info["has_structural_negative"]),
+                "why_headline": why_info.get("headline") if why_pos else None,
             })
 
         ranked.sort(key=lambda x: (-x["score"], x["symbol"]))
@@ -343,6 +380,8 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                 continue
             if req_above_sma50 and not cand["above_sma50"]:
                 continue
+            if avoid_why_neg and cand.get("why_neg"):
+                continue
             px = self._valid_price(cand.get("price"))
             if px is None:
                 continue
@@ -362,13 +401,19 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             projected_bp = max(0.0, projected_bp - qty * px * (1.0 + buffer_rate))
             atr = cand["atr"]
             stop_loss = max(px * (1.0 - hard_stop_pct / 100.0), px - atr_stop_mult * atr) if atr else px * (1.0 - hard_stop_pct / 100.0)
+            entry_feeds = ["market_data"]
+            if cand.get("quant_hit"):
+                entry_feeds.append("stock_api")
+            if cand.get("why_hit"):
+                entry_feeds.append("why_stock")
+            why_tag = " +why" if cand.get("why_hit") else ""
             buy_intents.append(
                 self.build_intent(
                     symbol=sym, side="buy", qty=qty, price=px, context=context,
                     target_weight=slot_weight,
-                    rationale_summary=f"RS Rotation buy {sym} (rank #{rank_by_sym[sym]}): score={cand['score']:.1f}, RS20={cand['rs20']:+.1f}%, highProx={cand['high_prox']:.2f}",
-                    indicators={"rs_score": cand["score"], "rank": rank_by_sym[sym], "rs20_pct": cand["rs20"], "high_prox": cand["high_prox"], "vol_surge": cand["vol_surge"], "stop_loss": round(stop_loss, 4)},
-                    feeds_used=["market_data"],
+                    rationale_summary=f"RS Rotation buy {sym} (rank #{rank_by_sym[sym]}): score={cand['score']:.1f}, RS20={cand['rs20']:+.1f}%, highProx={cand['high_prox']:.2f}{why_tag}",
+                    indicators={"rs_score": cand["score"], "rank": rank_by_sym[sym], "rs20_pct": cand["rs20"], "high_prox": cand["high_prox"], "vol_surge": cand["vol_surge"], "stop_loss": round(stop_loss, 4), "why_catalyst": cand.get("why_headline")},
+                    feeds_used=entry_feeds,
                     confidence=min(0.94, max(0.60, cand["score"] / 100.0)),
                 )
             )

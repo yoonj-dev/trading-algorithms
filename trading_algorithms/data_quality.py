@@ -187,3 +187,135 @@ def has_sufficient_live_coverage(
         "ratio": round(ratio, 4),
         "invalid_sample": dict(list(invalid_details.items())[:5]),
     }
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def evaluate_why_catalyst(
+    context: MarketContext | None,
+    symbol: str,
+    *,
+    max_age_hours: float = 36.0,
+) -> dict[str, Any]:
+    """Evaluate normalized why-stock catalyst signal for a symbol (graceful when absent/stale)."""
+    empty: dict[str, Any] = {
+        "available": False,
+        "status": "missing",
+        "direction": "neutral",
+        "is_positive_catalyst": False,
+        "is_negative_catalyst": False,
+        "has_structural_negative": False,
+        "confidence": "low",
+        "trigger_score": 0.0,
+        "headline": "",
+        "categories": [],
+    }
+    if context is None or not context.why_stock_by_ticker:
+        return empty
+    if context.statuses and "why_stock" in context.statuses:
+        if not is_feed_fresh(context, "why_stock", max_age_hours=max_age_hours)[0]:
+            return empty
+
+    sym = symbol.strip().upper()
+    entry = context.why_stock_by_ticker.get(sym)
+    if not isinstance(entry, dict):
+        return empty
+
+    age_h = _finite_float(entry.get("age_hours"))
+    if entry.get("is_fresh") is False or (age_h is not None and age_h > max_age_hours):
+        return empty
+
+    status = str(entry.get("status") or "no_clear_catalyst").strip().lower()
+    confidence = str(entry.get("confidence") or "low").strip().lower()
+    direction = str(entry.get("catalyst_direction") or "neutral").strip().lower()
+    trigger_score = _finite_float(entry.get("trigger_score")) or 0.0
+    headline = str(entry.get("headline_ko") or entry.get("headline") or "").strip()
+    categories = [str(c).strip().lower() for c in (entry.get("categories") or []) if str(c).strip()]
+
+    is_catalyst = status == "catalyst_found"
+    is_pos = bool(is_catalyst and direction == "positive" and confidence in ("high", "medium"))
+    is_neg = bool(is_catalyst and direction == "negative")
+    has_struct_neg = bool(entry.get("has_structural_negative", False)) or bool(
+        is_neg and (confidence in ("high", "medium") or any(c in ("earnings", "regulatory", "analyst") for c in categories))
+    )
+
+    return {
+        "available": True,
+        "status": status,
+        "direction": direction,
+        "is_positive_catalyst": is_pos,
+        "is_negative_catalyst": is_neg,
+        "has_structural_negative": has_struct_neg,
+        "confidence": confidence,
+        "trigger_score": trigger_score,
+        "headline": headline,
+        "categories": categories,
+    }
+
+
+def effective_quant_pick_score(
+    item: dict[str, Any],
+    min_quant_score: float,
+    *,
+    min_data_quality_score: float = 65.0,
+    require_rrr_gate: bool = True,
+) -> tuple[bool, float]:
+    """Validate and normalize a top_picks item across Champion v1 (with Shadow Challenger) and Challenger v2."""
+    if not isinstance(item, dict) or not bool(item.get("passed_gate", False)):
+        return False, 0.0
+
+    quality_status = str(item.get("quality_status") or "").strip().upper()
+    if quality_status == "FAIL":
+        return False, 0.0
+    dq = _finite_float(item.get("data_quality_score"))
+    if dq is not None and dq < min_data_quality_score:
+        return False, 0.0
+
+    if require_rrr_gate:
+        ref = item.get("reference_levels") if isinstance(item.get("reference_levels"), dict) else {}
+        rrr_flag = ref.get("rrr_meets_minimum")
+        if rrr_flag is None:
+            rrr_flag = item.get("rrr_meets_minimum")
+        if rrr_flag is False:
+            return False, 0.0
+
+    score = _finite_float(item.get("score"))
+    if score is None:
+        return False, 0.0
+
+    model_ver = str(item.get("model_version") or "").strip().lower()
+    if model_ver == "challenger-v2":
+        action_sig = str(item.get("action_signal") or "").strip().upper()
+        if action_sig == "AVOID":
+            return False, score
+        hz_thresh = _finite_float(item.get("horizon_threshold")) or 68.0
+        eff_min = max(hz_thresh, min_quant_score - 15.0)
+        if score < eff_min:
+            return False, score
+        return True, min(100.0, score + 15.0)
+
+    # Champion v1 or legacy payload
+    if score >= min_quant_score:
+        return True, score
+
+    hz_thresh = _finite_float(item.get("horizon_threshold"))
+    chal = item.get("challenger_v2") if isinstance(item.get("challenger_v2"), dict) else None
+    if (
+        hz_thresh is not None
+        and hz_thresh < min_quant_score
+        and score >= hz_thresh
+        and chal is not None
+        and bool(chal.get("confirmed", False))
+        and str(chal.get("action_signal") or "").strip().upper() == "ACCUMULATE"
+    ):
+        return True, max(score, min_quant_score)
+
+    return False, score

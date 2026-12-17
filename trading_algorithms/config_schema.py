@@ -133,6 +133,11 @@ POLICY_FIELD_SPECS: tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec("min_rvol", 0.70, "float", "multiple", "Minimum relative volume (consolidated volume only).", "selection", 0.2, 5.0),
     ConfigFieldSpec("max_atr_extension", 2.5, "float", "multiple", "Maximum intraday move in ATR units (anti-chasing).", "selection", 0.5, 5.0),
     ConfigFieldSpec("min_risk_reward", 1.5, "float", "ratio", "Minimum net cost-adjusted Risk/Reward ratio.", "selection", 0.8, 5.0),
+    ConfigFieldSpec("min_data_quality_score", 65.0, "float", "score", "Minimum stock-api data integrity score (0..100).", "selection", 0.0, 100.0, label_ko="최소 데이터 품질 점수", description_ko="stock-api 데이터 무결성 점수가 기준 미만인 종목을 제외합니다."),
+    ConfigFieldSpec("require_rrr_gate", True, "bool", "flag", "Require stock-api reference_levels.rrr_meets_minimum gate.", "selection", label_ko="최소 손익비(R:R) 게이트", description_ko="stock-api 손익비 게이트 미달 종목의 신규 진입을 차단합니다."),
+    ConfigFieldSpec("use_challenger_confirmation", True, "bool", "flag", "Apply bonus when Challenger v2 shadow engine confirms ACCUMULATE.", "selection", label_ko="Challenger v2 교차검증", description_ko="Challenger v2 섀도우 엔진의 ACCUMULATE 교차 확인 시 가점을 부여합니다."),
+    ConfigFieldSpec("use_why_catalyst_bonus", True, "bool", "flag", "Apply catalyst confirmation bonus from why.on-tap.xyz (why-stock).", "selection", label_ko="why-stock 촉매 가점", description_ko="why-stock 긍정 촉매가 확인된 종목에 가점을 부여합니다."),
+    ConfigFieldSpec("avoid_why_negative_catalyst", True, "bool", "flag", "Block new entries when why-stock reports fresh negative structural catalyst.", "selection", label_ko="why-stock 악재 회피", description_ko="why-stock 부정 촉매(실적 부진·규제·하향 등)가 감지된 종목의 신규 매수를 차단합니다."),
 )
 
 ALL_FIELD_SPECS: dict[str, ConfigFieldSpec] = {
@@ -233,6 +238,9 @@ STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
         ConfigFieldSpec("min_quant_score", 85.0, "float", "score", "Minimum Stock on Tap quant score.", "selection", 50.0, 100.0),
         ConfigFieldSpec("min_risk_reward", 1.2, "float", "ratio", "Minimum net cost-adjusted Risk/Reward ratio.", "selection", 0.8, 5.0),
         ConfigFieldSpec("use_smart_money_bonus", True, "bool", "flag", "Apply capped Alpha on Tap smart-money auxiliary bonus.", "selection"),
+        ConfigFieldSpec("use_challenger_confirmation", True, "bool", "flag", "Apply Challenger v2 shadow confirmation bonus.", "selection", label_ko="Challenger v2 교차검증"),
+        ConfigFieldSpec("use_why_catalyst_bonus", True, "bool", "flag", "Apply why-stock positive catalyst confirmation bonus.", "selection", label_ko="why-stock 촉매 가점"),
+        ConfigFieldSpec("avoid_why_negative_catalyst", True, "bool", "flag", "Avoid entries with fresh negative why-stock catalysts.", "selection", label_ko="why-stock 악재 회피"),
         ConfigFieldSpec("cost_bps", 18.0, "float", "bps", "Estimated round-trip transaction cost for net RRR check.", "costs", 0.0, 100.0),
     ),
     "swing_trend_following": (

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from trading_algorithms.data_quality import is_feed_fresh
+from trading_algorithms.data_quality import effective_quant_pick_score, evaluate_why_catalyst, is_feed_fresh
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import (
@@ -53,6 +53,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         "vix_max": 28.0,
         "use_earnings_blackout": True,
         "earnings_blackout_days": 2,
+        "avoid_why_negative_catalyst": True,
         "use_smart_money_bonus": False,
         "require_intraday_non_falling": True,
         "max_intraday_drop_pct": -0.5,
@@ -118,6 +119,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         vix_max = float(params.get("vix_max", 28.0))
         use_earnings_blackout = bool(params.get("use_earnings_blackout", True))
         earnings_blackout_days = max(0, int(params.get("earnings_blackout_days", 2)))
+        avoid_why_neg = bool(params.get("avoid_why_negative_catalyst", True))
         use_smart_money_bonus = bool(params.get("use_smart_money_bonus", False))
         require_non_falling = bool(params.get("require_intraday_non_falling", True))
         max_intraday_drop = float(params.get("max_intraday_drop_pct", -0.5))
@@ -305,12 +307,8 @@ class SwingTrendFollowingStrategy(BaseStrategy):
                     sym = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
                     if not sym:
                         continue
-                    passed_gate = bool(item.get("passed_gate", False))
-                    try:
-                        q_score = float(item.get("score") or 0.0)
-                    except (TypeError, ValueError):
-                        q_score = 0.0
-                    if passed_gate and q_score >= min_quant_score:
+                    ok, _eff_q = effective_quant_pick_score(item, min_quant_score)
+                    if ok:
                         top_picks_meta[sym] = item
                         if sym not in seen_candidates:
                             candidate_symbols.append(sym)
@@ -332,6 +330,9 @@ class SwingTrendFollowingStrategy(BaseStrategy):
                             continue
                     except (TypeError, ValueError):
                         pass
+
+            if avoid_why_neg and evaluate_why_catalyst(context, sym)["has_structural_negative"]:
+                continue
 
             bars = self._completed_daily_bars(
                 market_data.get(sym),

@@ -31,6 +31,7 @@ import math
 from typing import Any
 
 from trading_algorithms.data_quality import (
+    effective_quant_pick_score,
     has_sufficient_live_coverage,
     is_feed_fresh,
     validate_live_quote,
@@ -194,12 +195,14 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                 return scores
         for hz in horizons:
             for item in context.top_picks.get(hz, []) or []:
-                if not isinstance(item, dict) or not bool(item.get("passed_gate", False)):
+                if not isinstance(item, dict):
+                    continue
+                ok, eff_sc = effective_quant_pick_score(item, min_score)
+                if not ok:
                     continue
                 sym = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
-                sc = _safe_float(item.get("score"))
-                if sym and sc is not None and sc >= min_score:
-                    scores[sym] = max(scores.get(sym, 0.0), sc)
+                if sym:
+                    scores[sym] = max(scores.get(sym, 0.0), eff_sc)
         return scores
 
     def _is_owned_by_strategy(
