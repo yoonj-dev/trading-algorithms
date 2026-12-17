@@ -102,6 +102,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         "use_dynamic_universe": True,
         "min_avg_dollar_volume_usd": 20_000_000.0,
         "max_spread_bps": 35.0,
+        "max_extended_spread_bps": 80.0,
         "include_top_picks": True,
         "top_picks_horizons": ["short_term", "mid_term", "overall"],
         "min_quant_score": 82.0,
@@ -273,6 +274,9 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         strict_live = bool(params.get("strict_live_quotes", True))
         max_quote_age = float(params.get("max_quote_age_seconds", 180.0))
         max_spread_bps = float(params.get("max_spread_bps", 35.0))
+        sess_name = str((context.market_session or {}).get("session") or "").strip().lower() if context else ""
+        if sess_name in ("pre_market", "after_market"):
+            max_spread_bps = max(max_spread_bps, float(params.get("max_extended_spread_bps", 80.0)))
         is_live_or_paper = bool(
             context is not None and str(context.execution_mode or "backtest").strip().lower() in ("live", "paper")
         )

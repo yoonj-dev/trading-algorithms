@@ -243,3 +243,36 @@ def test_evaluate_why_catalyst_graceful_when_missing_or_stale() -> None:
         why_stock_by_ticker={"NVDA": {"status": "catalyst_found", "is_fresh": False, "age_hours": 80.0}},
     )
     assert evaluate_why_catalyst(stale_ctx, "NVDA")["available"] is False
+
+
+def test_extended_hours_entries_enabled_by_default_except_orb_and_closed() -> None:
+    from trading_algorithms.strategies.opening_range_breakout import OpeningRangeBreakoutStrategy
+
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    pre_ctx = MarketContext(
+        fetched_at=now_iso,
+        execution_mode="live",
+        market_session={"session": "pre_market", "is_open_extended": True, "is_open_regular": False},
+    )
+    after_ctx = MarketContext(
+        fetched_at=now_iso,
+        execution_mode="live",
+        market_session={"session": "after_market", "is_open_extended": True, "is_open_regular": False},
+    )
+    closed_ctx = MarketContext(
+        fetched_at=now_iso,
+        execution_mode="live",
+        market_session={"session": "closed", "is_open_extended": False, "is_open_regular": False},
+    )
+
+    quant = OnTapQuantPicksStrategy()
+    rs = RelativeStrengthRotationStrategy()
+    orb = OpeningRangeBreakoutStrategy()
+
+    assert quant.session_allows_entry(pre_ctx) is True
+    assert quant.session_allows_entry(after_ctx) is True
+    assert quant.session_allows_entry(closed_ctx) is False
+    assert rs.session_allows_entry(pre_ctx) is True
+    assert rs.session_allows_entry(after_ctx) is True
+    assert orb.session_allows_entry(pre_ctx) is False
+    assert orb.session_allows_entry(after_ctx) is False

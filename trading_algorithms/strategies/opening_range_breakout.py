@@ -43,6 +43,7 @@ class OpeningRangeBreakoutStrategy(BaseStrategy):
         "min_risk_reward": 1.5,
         "target_range_mult": 2.0,
         "max_spread_bps": 35.0,
+        "allow_extended_entries": False,
         "max_quote_age_seconds": 120.0,
         "atr_stop_mult": 1.2,
         "trailing_stop_pct": 1.5,

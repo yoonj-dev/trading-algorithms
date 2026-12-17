@@ -138,6 +138,8 @@ POLICY_FIELD_SPECS: tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec("use_challenger_confirmation", True, "bool", "flag", "Apply bonus when Challenger v2 shadow engine confirms ACCUMULATE.", "selection", label_ko="Challenger v2 교차검증", description_ko="Challenger v2 섀도우 엔진의 ACCUMULATE 교차 확인 시 가점을 부여합니다."),
     ConfigFieldSpec("use_why_catalyst_bonus", True, "bool", "flag", "Apply catalyst confirmation bonus from why.on-tap.xyz (why-stock).", "selection", label_ko="why-stock 촉매 가점", description_ko="why-stock 긍정 촉매가 확인된 종목에 가점을 부여합니다."),
     ConfigFieldSpec("avoid_why_negative_catalyst", True, "bool", "flag", "Block new entries when why-stock reports fresh negative structural catalyst.", "selection", label_ko="why-stock 악재 회피", description_ko="why-stock 부정 촉매(실적 부진·규제·하향 등)가 감지된 종목의 신규 매수를 차단합니다."),
+    ConfigFieldSpec("allow_extended_entries", True, "bool", "flag", "Allow limit-order entries during US pre-market and after-market sessions.", "execution", label_ko="정규장 외(프리·애프터) 매수 허용", description_ko="프리마켓·애프터마켓에서도 실시간 호가 스프레드 검증 후 지정가 매수를 허용합니다."),
+    ConfigFieldSpec("max_extended_spread_bps", 80.0, "float", "bps", "Maximum allowed bid/ask spread (bps) for extended-hours entries.", "execution", 10.0, 300.0, label_ko="정규장 외 최대 호가 스프레드(bps)", description_ko="프리마켓·애프터마켓에서 호가 스프레드가 이 기준을 초과하면 신규 매수를 차단합니다."),
 )
 
 ALL_FIELD_SPECS: dict[str, ConfigFieldSpec] = {

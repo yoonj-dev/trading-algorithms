@@ -71,6 +71,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         "max_feed_age_hours": 24.0,
         "max_quote_age_seconds": 180.0,
         "max_spread_bps": 40.0,
+        "max_extended_spread_bps": 80.0,
         "cost_bps": 18.0,
         "capital_allocation_pct": 1.0,
         "use_unsettled_sell_proceeds": False,
@@ -234,6 +235,9 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         max_feed_age_hours = float(params.get("max_feed_age_hours", 24.0))
         max_quote_age = float(params.get("max_quote_age_seconds", 180.0))
         max_spread_bps = float(params.get("max_spread_bps", 40.0))
+        sess_name = str((context.market_session or {}).get("session") or "").strip().lower() if context else ""
+        if sess_name in ("pre_market", "after_market"):
+            max_spread_bps = max(max_spread_bps, float(params.get("max_extended_spread_bps", 80.0)))
         cost_bps = max(0.0, float(params.get("cost_bps", 18.0)))
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
         is_live_or_paper = exec_mode in ("live", "paper")
