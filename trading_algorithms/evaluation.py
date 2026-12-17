@@ -20,6 +20,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import random
+from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Any
 
@@ -309,11 +310,30 @@ def run_strategy_backtest(
     last_regime_dict: dict[str, Any] = {}
     prev_equity = cash
 
+    # Pre-index sorted bars and dates for O(log N) slicing per evaluation day
+    sorted_md: dict[str, list[OHLCVBar]] = {}
+    dates_md: dict[str, list[str]] = {}
+    bar_map_md: dict[str, dict[str, OHLCVBar]] = {}
+    for sym, bars in dataset.market_data.items():
+        if not bars:
+            sorted_md[sym] = []
+            dates_md[sym] = []
+            bar_map_md[sym] = {}
+            continue
+        is_sorted = all(bars[i].date <= bars[i + 1].date for i in range(len(bars) - 1))
+        ordered = bars if is_sorted else sorted(bars, key=lambda b: b.date)
+        sorted_md[sym] = ordered
+        dates_md[sym] = [b.date for b in ordered]
+        bmap: dict[str, OHLCVBar] = {}
+        for b in ordered:
+            bmap.setdefault(b.date, b)
+        bar_map_md[sym] = bmap
+
     for d_str in eval_dates:
         # Strict zero-look-ahead: pass only completed bars < d_str + today's midday LiveQuote
         past_bars: dict[str, list[OHLCVBar]] = {
-            sym: [b for b in bars if b.date < d_str]
-            for sym, bars in dataset.market_data.items()
+            sym: ordered[: bisect_left(dates_md[sym], d_str)]
+            for sym, ordered in sorted_md.items()
         }
         day_quotes = dataset.intraday_quotes.get(d_str, {})
         context = MarketContext(
@@ -368,6 +388,7 @@ def run_strategy_backtest(
         half_spread_rate = (cfg.spread_bps / 2.0) / 10000.0
         slip_rate = cfg.slippage_bps / 10000.0
         comm_rate = cfg.fee_bps / 10000.0
+        sell_sec_rate = max(0.0, float(getattr(cfg, "sell_sec_bps", 0.0) or 0.0)) / 10000.0
 
         for it in [x for x in intents if x.side == "sell"] + [x for x in intents if x.side == "buy"]:
             sym = it.symbol.strip().upper()
@@ -375,21 +396,26 @@ def run_strategy_backtest(
             ref_px = q.price if q is not None else float(it.limit_price or 0.0)
             if ref_px <= 0:
                 continue
+            lev_mult = 1.5 if is_leveraged_etf(sym) else 1.0
+            eff_half_spread = half_spread_rate * lev_mult
+            eff_slip = slip_rate * lev_mult
 
             if it.side == "sell":
                 pos = positions.get(sym)
                 if pos is None or pos.qty <= 0:
                     continue
                 fill_qty = min(pos.qty, float(it.qty))
-                exec_px = ref_px * (1.0 - half_spread_rate - slip_rate)
+                exec_px = ref_px * (1.0 - eff_half_spread - eff_slip)
                 gross = fill_qty * exec_px
                 comm = gross * comm_rate
-                total_commission += comm
-                total_spread += fill_qty * ref_px * half_spread_rate
-                total_slippage += fill_qty * ref_px * slip_rate
+                sec_fee = gross * sell_sec_rate
+                total_fee = comm + sec_fee
+                total_commission += total_fee
+                total_spread += fill_qty * ref_px * eff_half_spread
+                total_slippage += fill_qty * ref_px * eff_slip
                 total_traded_notional += gross
-                cash += (gross - comm)
-                pnl = (exec_px - pos.avg_price) * fill_qty - comm
+                cash += (gross - total_fee)
+                pnl = (exec_px - pos.avg_price) * fill_qty - total_fee
                 trade_pnls.append(pnl)
                 trade_count += 1
                 rem = pos.qty - fill_qty
@@ -404,7 +430,7 @@ def run_strategy_backtest(
                     eff_qty = 1 if float(it.qty) >= 1 else 0
                 if eff_qty < 1:
                     continue
-                exec_px = ref_px * (1.0 + half_spread_rate + slip_rate)
+                exec_px = ref_px * (1.0 + eff_half_spread + eff_slip)
                 gross = eff_qty * exec_px
                 comm = gross * comm_rate
                 if gross + comm > cash:
@@ -415,8 +441,8 @@ def run_strategy_backtest(
                     comm = gross * comm_rate
                 cash -= (gross + comm)
                 total_commission += comm
-                total_spread += eff_qty * ref_px * half_spread_rate
-                total_slippage += eff_qty * ref_px * slip_rate
+                total_spread += eff_qty * ref_px * eff_half_spread
+                total_slippage += eff_qty * ref_px * eff_slip
                 total_traded_notional += gross
                 trade_count += 1
                 init_sl = it.indicators.get("stop_loss") if isinstance(it.indicators, dict) else None
@@ -450,27 +476,30 @@ def run_strategy_backtest(
                         initial_stop_loss=float(init_sl) if init_sl is not None else None,
                     )
 
-        # Mandatory EOD flatten for any leveraged intraday ETF held at close
-        for lev_sym in [s for s in list(positions.keys()) if is_leveraged_etf(s)]:
-            pos = positions.pop(lev_sym)
-            eod_bar = next((b for b in dataset.market_data.get(lev_sym, []) if b.date == d_str), None)
-            eod_px = eod_bar.close if eod_bar is not None else pos.current_price
-            lev_spread = half_spread_rate * 1.5
-            lev_slip = slip_rate * 1.5
-            exec_px = eod_px * (1.0 - lev_spread - lev_slip)
-            gross = pos.qty * exec_px
-            comm = gross * comm_rate
-            total_commission += comm
-            total_spread += pos.qty * eod_px * lev_spread
-            total_slippage += pos.qty * eod_px * lev_slip
-            total_traded_notional += gross
-            cash += (gross - comm)
-            trade_pnls.append((exec_px - pos.avg_price) * pos.qty - comm)
-            trade_count += 1
+        # Mandatory EOD flatten for any leveraged intraday ETF held at close (when enabled)
+        if getattr(cfg, "flatten_leveraged_eod", True):
+            for lev_sym in [s for s in list(positions.keys()) if is_leveraged_etf(s)]:
+                pos = positions.pop(lev_sym)
+                eod_bar = bar_map_md.get(lev_sym, {}).get(d_str)
+                eod_px = eod_bar.close if eod_bar is not None else pos.current_price
+                lev_spread = half_spread_rate * 1.5
+                lev_slip = slip_rate * 1.5
+                exec_px = eod_px * (1.0 - lev_spread - lev_slip)
+                gross = pos.qty * exec_px
+                comm = gross * comm_rate
+                sec_fee = gross * sell_sec_rate
+                total_fee = comm + sec_fee
+                total_commission += total_fee
+                total_spread += pos.qty * eod_px * lev_spread
+                total_slippage += pos.qty * eod_px * lev_slip
+                total_traded_notional += gross
+                cash += (gross - total_fee)
+                trade_pnls.append((exec_px - pos.avg_price) * pos.qty - total_fee)
+                trade_count += 1
 
         eod_holdings = 0.0
         for sym, pos in positions.items():
-            eod_bar = next((b for b in dataset.market_data.get(sym, []) if b.date == d_str), None)
+            eod_bar = bar_map_md.get(sym, {}).get(d_str)
             eod_px = eod_bar.close if eod_bar is not None else pos.current_price
             pos.current_price = eod_px
             pos.market_value_usd = pos.qty * eod_px
@@ -529,10 +558,19 @@ def run_strategy_backtest(
     avg_eq = sum(pt["equity"] for pt in equity_curve) / len(equity_curve) if equity_curve else init_cap
     turnover_pct = (total_traded_notional / avg_eq) * 100.0 if avg_eq > 0 else 0.0
 
+    sortino = 0.0
+    if len(daily_returns) >= 2:
+        downside = [min(0.0, r) ** 2 for r in daily_returns]
+        dd_dev = math.sqrt(sum(downside) / len(downside))
+        if dd_dev > 1e-12:
+            sortino = (mean_r / dd_dev) * math.sqrt(252.0)
+    mdd_abs = abs(max_dd)
+    calmar = (cagr_pct / mdd_abs) if mdd_abs > 1e-6 else 0.0
+
     return BacktestResult(
         strategy_id=strategy.strategy_id,
-        start_date=eval_dates[0],
-        end_date=eval_dates[-1],
+        start_date=eval_dates[0] if eval_dates else "",
+        end_date=eval_dates[-1] if eval_dates else "",
         initial_capital_usd=init_cap,
         final_equity_usd=round(final_equity, 2),
         total_return_pct=round(total_return_pct, 2),
@@ -549,6 +587,8 @@ def run_strategy_backtest(
         win_rate_pct=round(win_rate, 2),
         payoff_ratio=round(payoff_ratio, 2),
         profit_factor=round(profit_factor, 2),
+        sortino_ratio=round(sortino, 2),
+        calmar_ratio=round(calmar, 2),
         avg_market_exposure_pct=round(sum(exposures) / len(exposures), 2) if exposures else 0.0,
         max_consecutive_losses=max_consec_losses,
         total_spread_cost_usd=round(total_spread, 2),
@@ -705,7 +745,10 @@ def _daily_returns_from_curve(curve: list[dict[str, Any]]) -> dict[str, float]:
     prev_eq: float | None = None
     for pt in curve:
         d = str(pt.get("date") or "")[:10]
-        eq = float(pt.get("equity_usd") or 0.0)
+        raw_eq = pt.get("equity_usd")
+        if raw_eq is None:
+            raw_eq = pt.get("equity")
+        eq = float(raw_eq or 0.0)
         if prev_eq is not None and prev_eq > 0 and d:
             out[d] = (eq / prev_eq) - 1.0
         prev_eq = eq

@@ -57,7 +57,7 @@ class _Stub(BaseStrategy):
 class TestTwelveStrategyRegistryAndSchema:
     def test_registry_and_korean_schema_cover_all_12_strategies(self) -> None:
         strats = list_default_strategies()
-        assert len(strats) == 12
+        assert len(strats) == 13
         sids = {s.strategy_id for s in strats}
         expected = {
             "intraday_market_reactive",
@@ -72,12 +72,13 @@ class TestTwelveStrategyRegistryAndSchema:
             "volatility_contraction_breakout",
             "event_driven_momentum",
             "bear_market_tactical",
+            "leveraged_trend_sleeve",
         }
         assert sids == expected
         schema = export_config_schema()
         assert set(schema["strategies"].keys()) == expected
         # Verify Korean labels & descriptions on new aggressive strategies
-        for sid in ("earnings_surprise_momentum", "opening_range_breakout", "short_term_mean_reversion", "relative_strength_rotation", "volatility_contraction_breakout", "event_driven_momentum", "bear_market_tactical"):
+        for sid in ("earnings_surprise_momentum", "opening_range_breakout", "short_term_mean_reversion", "relative_strength_rotation", "volatility_contraction_breakout", "event_driven_momentum", "bear_market_tactical", "leveraged_trend_sleeve"):
             fields = schema["strategies"][sid]
             assert any(f.get("label_ko") and f.get("description_ko") for f in fields)
 
@@ -264,9 +265,9 @@ class TestTwelveStrategyEvaluation:
     def test_twelve_strategy_evaluation_returns_extended_metrics_and_correlations(self) -> None:
         res = run_twelve_strategy_evaluation(n_days=20, warmup_days=35, seed=19)
         assert res["evaluation_kind"] == "synthetic_stress_test"
-        assert res["strategy_count"] == 12
-        assert len(res["individual_strategies"]) == 12
-        assert len(res["strategy_correlation_matrix"]) == 12
+        assert res["strategy_count"] == 13
+        assert len(res["individual_strategies"]) == 13
+        assert len(res["strategy_correlation_matrix"]) == 13
         for metric_key in ("return_pct", "cagr_pct", "mdd_pct", "sharpe", "sortino", "calmar", "profit_factor", "win_rate_pct"):
             assert metric_key in res["all_12_combined"]
         assert "delta_return_pct" in res["incremental_12_vs_5"]

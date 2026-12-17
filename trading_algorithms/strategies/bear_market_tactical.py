@@ -51,11 +51,34 @@ class BearMarketTacticalStrategy(BaseStrategy):
         "squeeze_stop_pct_3x": 4.0,
         "trailing_stop_pct_1x": 2.0,
         "trailing_stop_pct_3x": 3.0,
+        "sharp_bounce_pct": 0.8,
+        "require_structural_bear": False,
+        "exit_above_spy_sma20": False,
         "flatten_minutes_before_close": 15,
         "max_positions": 2,
         "enforce_position_ownership": True,
         "use_unsettled_sell_proceeds": False,
     }
+
+    @staticmethod
+    def _valid_price(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if (math.isfinite(num) and num > 0.0) else None
+
+    @staticmethod
+    def _finite_float(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
 
     def generate_signals(
         self,
@@ -76,6 +99,9 @@ class BearMarketTacticalStrategy(BaseStrategy):
         stop_3x = float(params.get("squeeze_stop_pct_3x", 4.0))
         trail_1x = float(params.get("trailing_stop_pct_1x", 2.0))
         trail_3x = float(params.get("trailing_stop_pct_3x", 3.0))
+        sharp_bounce_pct = float(params.get("sharp_bounce_pct", 0.8))
+        req_structural_bear = bool(params.get("require_structural_bear", False))
+        exit_above_sma20 = bool(params.get("exit_above_spy_sma20", False))
         flatten_mins = int(params.get("flatten_minutes_before_close", 15))
         max_positions = max(1, int(params.get("max_positions", 2)))
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
@@ -83,45 +109,78 @@ class BearMarketTacticalStrategy(BaseStrategy):
 
         regime = evaluate_market_regime(as_of, market_data, context)
         ms = (context.market_session if context else {}) or {}
-        mins_to_close = ms.get("minutes_to_regular_close")
-        near_eod = mins_to_close is not None and float(mins_to_close) <= float(flatten_mins)
+        mins_to_close = self._finite_float(ms.get("minutes_to_regular_close"))
+        near_eod = mins_to_close is not None and mins_to_close <= float(flatten_mins)
 
         # Evaluate multi-factor bearish confirmation signals (never single-factor VIX or dip alone)
-        spy_bars = bars_up_to(market_data.get("SPY"), as_of)
-        qqq_bars = bars_up_to(market_data.get("QQQ"), as_of)
+        spy_bars = [
+            b
+            for b in bars_up_to(market_data.get("SPY"), as_of)
+            if math.isfinite(b.close) and b.close > 0
+        ]
+        qqq_bars = [
+            b
+            for b in bars_up_to(market_data.get("QQQ"), as_of)
+            if math.isfinite(b.close) and b.close > 0
+        ]
         spy_m = compute_intraday_metrics("SPY", as_of, market_data, context)
         qqq_m = compute_intraday_metrics("QQQ", as_of, market_data, context)
-        spy_px = float(spy_m["price"] or (spy_bars[-1].close if spy_bars else 0.0))
-        qqq_px = float(qqq_m["price"] or (qqq_bars[-1].close if qqq_bars else 0.0))
-        spy_sma20 = calc_sma(spy_bars, 20) if spy_bars else None
-        spy_sma50 = calc_sma(spy_bars, 50) if spy_bars else None
+        spy_px = self._valid_price(spy_m.get("price")) or (
+            self._valid_price(spy_bars[-1].close) if spy_bars else None
+        ) or 0.0
+        qqq_px = self._valid_price(qqq_m.get("price")) or (
+            self._valid_price(qqq_bars[-1].close) if qqq_bars else None
+        ) or 0.0
+        spy_sma20 = self._finite_float(calc_sma(spy_bars, 20)) if spy_bars else None
+        spy_sma50 = self._finite_float(calc_sma(spy_bars, 50)) if spy_bars else None
+        spy_sma200 = self._finite_float(calc_sma(spy_bars, 200)) if spy_bars else None
+        qqq_sma50 = self._finite_float(calc_sma(qqq_bars, 50)) if qqq_bars else None
+
+        spy_vwap = self._valid_price(spy_m.get("vwap"))
+        qqq_chg = self._finite_float(qqq_m.get("change_pct"))
+        spy_chg = self._finite_float(spy_m.get("change_pct"))
+        spy_from_open = self._finite_float(spy_m.get("from_open_pct"))
+        pos_sec_ratio = self._finite_float(
+            getattr(regime, "sector_breadth", getattr(regime, "positive_sector_ratio", None))
+        )
+        vix_val = self._finite_float(context.vix) if context else None
 
         bear_signals: list[str] = []
         if spy_sma20 is not None and spy_px > 0 and spy_px < spy_sma20:
             bear_signals.append("spy_below_sma20")
         if spy_sma50 is not None and spy_px > 0 and spy_px < spy_sma50:
             bear_signals.append("spy_below_sma50")
-        if spy_m["vwap"] is not None and spy_px > 0 and spy_px < float(spy_m["vwap"]):
+        if spy_sma200 is not None and spy_px > 0 and spy_px < spy_sma200:
+            bear_signals.append("spy_below_sma200")
+        if spy_vwap is not None and spy_px > 0 and spy_px < spy_vwap:
             bear_signals.append("spy_below_vwap")
-        if qqq_m["change_pct"] is not None and float(qqq_m["change_pct"]) <= -0.8:
+        if qqq_chg is not None and qqq_chg <= -0.8:
             bear_signals.append("qqq_intraday_weak")
-        pos_sec_ratio = getattr(regime, "positive_sector_ratio", None)
-        if pos_sec_ratio is not None and float(pos_sec_ratio) <= 0.35:
+        if pos_sec_ratio is not None and pos_sec_ratio <= 0.35:
             bear_signals.append("weak_sector_breadth")
-        if context and context.vix is not None and float(context.vix) >= vix_min:
+        if vix_val is not None and vix_val >= vix_min:
             bear_signals.append("vix_elevated")
         if regime.regime in ("RISK_OFF_DEFENSIVE", "CRISIS_HALT"):
             bear_signals.append(f"regime_{regime.regime}")
 
         sharp_bounce = bool(
-            (spy_m["change_pct"] is not None and float(spy_m["change_pct"]) >= 0.8)
-            or (spy_m["from_open_pct"] is not None and float(spy_m["from_open_pct"]) >= 0.7)
+            (spy_chg is not None and spy_chg >= sharp_bounce_pct)
+            or (spy_from_open is not None and spy_from_open >= max(0.7, sharp_bounce_pct - 0.1))
             or regime.regime == "RISK_ON_TREND"
         )
+        structural_bear_ok = True
+        if req_structural_bear:
+            structural_bear_ok = bool(
+                spy_sma50 is not None
+                and spy_px > 0
+                and spy_px < spy_sma50
+                and (spy_sma200 is None or spy_px < spy_sma200)
+            )
 
         buffer_rate = 0.0020
         min_order_usd = 25.0
-        projected_bp = self.effective_buying_power(portfolio)
+        raw_bp = self.effective_buying_power(portfolio)
+        projected_bp = raw_bp if (math.isfinite(raw_bp) and raw_bp > 0) else 0.0
         sell_intents: list[OrderIntent] = []
         exited: set[str] = set()
 
@@ -130,19 +189,34 @@ class BearMarketTacticalStrategy(BaseStrategy):
             sym = raw_sym.strip().upper()
             if not self.is_owned_by_strategy(pos.owner_strategy_id, context=context):
                 continue
-            if self.has_pending_order_for(portfolio, sym, side="sell") or float(pos.sellable_qty) < 1.0:
+            sellable_qty = float(pos.sellable_qty)
+            if (
+                self.has_pending_order_for(portfolio, sym, side="sell")
+                or not math.isfinite(sellable_qty)
+                or sellable_qty < 1.0
+            ):
                 continue
             is_3x = is_bear_leveraged_etf(sym)
             metrics = compute_intraday_metrics(sym, as_of, market_data, context)
-            bars = bars_up_to(market_data.get(sym), as_of)
-            px = float(metrics["price"] or (bars[-1].close if bars else pos.current_price))
-            if px <= 0:
+            bars = [
+                b
+                for b in bars_up_to(market_data.get(sym), as_of)
+                if math.isfinite(b.close) and b.close > 0
+            ]
+            px = self._valid_price(metrics.get("price"))
+            if px is None and bars:
+                px = self._valid_price(bars[-1].close)
+            if px is None:
+                px = self._valid_price(pos.current_price)
+            if px is None:
                 continue
-            avg_px = float(pos.avg_price or px)
-            peak_px = max(float(pos.peak_price or 0.0), avg_px, px)
+            avg_px = self._valid_price(pos.avg_price) or px
+            raw_peak = self._valid_price(pos.peak_price) or 0.0
+            peak_px = max(raw_peak, avg_px, px)
+            init_sl = self._valid_price(pos.initial_stop_loss) or 0.0
             stop_pct = stop_3x if is_3x else stop_1x
             trail_pct = trail_3x if is_3x else trail_1x
-            stop_px = max(avg_px * (1.0 - stop_pct / 100.0), float(pos.initial_stop_loss or 0.0))
+            stop_px = max(avg_px * (1.0 - stop_pct / 100.0), init_sl)
             trail_px = peak_px * (1.0 - trail_pct / 100.0)
 
             reasons: list[str] = []
@@ -152,12 +226,14 @@ class BearMarketTacticalStrategy(BaseStrategy):
                 reasons.append(f"short_squeeze_stop({px:.2f}<={stop_px:.2f})")
             elif sharp_bounce:
                 reasons.append("sharp_bounce_or_downtrend_ended")
+            elif exit_above_sma20 and spy_sma20 is not None and spy_px > spy_sma20:
+                reasons.append(f"spy_reclaimed_sma20({spy_px:.2f}>{spy_sma20:.2f})")
             elif peak_px >= avg_px * 1.02 and px <= trail_px:
                 reasons.append(f"trailing_stop({px:.2f}<={trail_px:.2f})")
 
             if reasons:
-                qty = float(math.floor(float(pos.sellable_qty)))
-                if qty >= 1.0:
+                qty = float(math.floor(sellable_qty))
+                if math.isfinite(qty) and qty >= 1.0:
                     intent = self.build_intent(
                         symbol=sym, side="sell", qty=qty, price=px, context=context,
                         target_weight=0.0,
@@ -178,23 +254,32 @@ class BearMarketTacticalStrategy(BaseStrategy):
             return sell_intents
         if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
             return sell_intents
-        if len(bear_signals) < min_bear_sigs or sharp_bounce:
+        if len(bear_signals) < min_bear_sigs or sharp_bounce or not structural_bear_ok:
             record_diagnostic(context, self.strategy_id, {"status": "insufficient_bear_confirmation_or_bounce", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
             return sell_intents
 
         # Block if opposing bull leveraged ETF is currently held
-        if any(float(p.qty) > 0 and is_bull_leveraged_etf(s) for s, p in portfolio.positions.items()):
+        if any(
+            math.isfinite(float(p.qty)) and float(p.qty) > 0 and is_bull_leveraged_etf(s)
+            for s, p in portfolio.positions.items()
+        ):
             record_diagnostic(context, self.strategy_id, {"status": "blocked_opposing_bull_leveraged_held", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
             return sell_intents
 
         total_equity = float(portfolio.total_equity_usd)
         allocated_equity = self.strategy_allocated_equity(portfolio)
-        if total_equity <= 0 or allocated_equity <= 0:
+        if (
+            not math.isfinite(total_equity)
+            or total_equity <= 0
+            or not math.isfinite(allocated_equity)
+            or allocated_equity <= 0
+            or projected_bp <= 0
+        ):
             return sell_intents
 
         owned_count = sum(
             1 for s, p in portfolio.positions.items()
-            if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
+            if math.isfinite(float(p.qty)) and float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
         available_slots = max(0, max_positions - owned_count)
         if available_slots <= 0:
@@ -202,39 +287,59 @@ class BearMarketTacticalStrategy(BaseStrategy):
 
         # Unified leveraged ETF headroom (bull + bear combined <= 15% of total equity!)
         risk_snap = compute_portfolio_risk_snapshot(portfolio)
-        rem_lev_usd = max(0.0, total_equity * lev_cap - risk_snap.leveraged_exposure_usd)
+        lev_exp = float(risk_snap.leveraged_exposure_usd)
+        rem_lev_usd = max(0.0, total_equity * lev_cap - lev_exp) if math.isfinite(lev_exp) else 0.0
 
         # Pick best candidate: 3x inverse (intraday only, if not near EOD & leverage headroom > 0) + 1x inverse
         candidates: list[tuple[str, bool]] = []
         if enable_3x and not near_eod and rem_lev_usd >= min_order_usd:
             for sym in inv_3x:
                 candidates.append((sym, True))
-        for sym in inv_1x:
+        # Prioritize PSQ if QQQ is weaker than SPY, else SH/RWM
+        ordered_1x = list(inv_1x)
+        if "PSQ" in ordered_1x and qqq_sma50 is not None and qqq_px > 0 and qqq_px < qqq_sma50:
+            ordered_1x = ["PSQ"] + [s for s in ordered_1x if s != "PSQ"]
+        for sym in ordered_1x:
             candidates.append((sym, False))
 
         buy_intents: list[OrderIntent] = []
+        slot_frac = 1.0 / float(max(1, max_positions))
         for sym, is_3x in candidates:
             if len(buy_intents) >= available_slots:
                 break
             if sym in exited or self.has_pending_order_for(portfolio, sym):
                 continue
-            if sym in portfolio.positions and float(portfolio.positions[sym].qty) > 0:
+            if sym in portfolio.positions and math.isfinite(float(portfolio.positions[sym].qty)) and float(portfolio.positions[sym].qty) > 0:
                 continue
-            bars = bars_up_to(market_data.get(sym), as_of)
+            bars = [
+                b
+                for b in bars_up_to(market_data.get(sym), as_of)
+                if math.isfinite(b.close) and b.close > 0
+            ]
             metrics = compute_intraday_metrics(sym, as_of, market_data, context)
-            px = float(metrics["price"] or (bars[-1].close if bars else 0.0))
-            if px <= 0:
+            px = self._valid_price(metrics.get("price"))
+            if px is None and bars:
+                px = self._valid_price(bars[-1].close)
+            if px is None:
                 continue
 
             if is_3x:
                 target_usd = min(total_equity * lev_target, rem_lev_usd, allocated_equity, projected_bp)
             else:
-                target_usd = min(allocated_equity * 0.50, projected_bp)
+                target_usd = min(allocated_equity * slot_frac, projected_bp)
 
-            qty = float(math.floor(target_usd / (px * (1.0 + buffer_rate))))
-            if qty < 1.0 or qty * px < min_order_usd:
+            denom = px * (1.0 + buffer_rate)
+            if not (math.isfinite(target_usd) and target_usd > 0 and math.isfinite(denom) and denom > 0):
+                continue
+            buy_ratio = target_usd / denom
+            if not math.isfinite(buy_ratio) or buy_ratio <= 0:
+                continue
+            qty = float(math.floor(buy_ratio))
+            if not math.isfinite(qty) or qty < 1.0:
                 continue
             notional = qty * px
+            if not math.isfinite(notional) or notional < min_order_usd:
+                continue
             projected_bp = max(0.0, projected_bp - notional * (1.0 + buffer_rate))
             if is_3x:
                 rem_lev_usd = max(0.0, rem_lev_usd - notional)

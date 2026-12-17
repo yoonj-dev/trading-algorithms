@@ -53,13 +53,17 @@ def _completed_daily_bars(bars: list[OHLCVBar] | None, as_of: str) -> list[OHLCV
     if not bars:
         return []
     cutoff = as_of[:10]
-    return [b for b in bars if b.close > 0 and b.date[:10] < cutoff]
+    return [b for b in bars if math.isfinite(b.close) and b.close > 0 and b.date[:10] < cutoff]
 
 
 def _calc_sma_closes(bars: list[OHLCVBar], period: int) -> float | None:
     if period <= 0 or len(bars) < period:
         return None
-    return sum(b.close for b in bars[-period:]) / float(period)
+    closes = [b.close for b in bars[-period:] if math.isfinite(b.close) and b.close > 0]
+    if len(closes) < period:
+        return None
+    val = sum(closes) / float(period)
+    return val if math.isfinite(val) else None
 
 
 def resolve_prior_close(
@@ -69,18 +73,23 @@ def resolve_prior_close(
     quote_detail: LiveQuote | None = None,
 ) -> float | None:
     """Resolve the prior trading session's close for intraday change calculations."""
-    if quote_detail is not None and quote_detail.prev_close is not None and quote_detail.prev_close > 0:
+    if (
+        quote_detail is not None
+        and quote_detail.prev_close is not None
+        and math.isfinite(quote_detail.prev_close)
+        and quote_detail.prev_close > 0
+    ):
         return float(quote_detail.prev_close)
 
     bars = market_data.get(symbol.strip().upper()) or []
     cutoff = as_of[:10]
-    valid = [b for b in bars if b.close > 0 and b.date[:10] <= cutoff]
+    valid = [b for b in bars if math.isfinite(b.close) and b.close > 0 and b.date[:10] <= cutoff]
     if not valid:
         return None
     if valid[-1].date[:10] == cutoff:
         if len(valid) >= 2:
             return float(valid[-2].close)
-        if valid[-1].open > 0:
+        if math.isfinite(valid[-1].open) and valid[-1].open > 0:
             return float(valid[-1].open)
         return float(valid[-1].close)
     return float(valid[-1].close)
@@ -132,12 +141,18 @@ def compute_intraday_metrics(
 
     bars = market_data.get(sym) or []
     cutoff = as_of[:10]
-    valid_bars = [b for b in bars if b.close > 0 and b.date[:10] <= cutoff]
+    valid_bars = [b for b in bars if math.isfinite(b.close) and b.close > 0 and b.date[:10] <= cutoff]
 
     price: float | None = None
-    if detail is not None and quote_valid and detail.price > 0:
+    if detail is not None and quote_valid and math.isfinite(detail.price) and detail.price > 0:
         price = float(detail.price)
-    elif not strict_live_quotes and detail is not None and detail.price > 0 and not detail.halted:
+    elif (
+        not strict_live_quotes
+        and detail is not None
+        and math.isfinite(detail.price)
+        and detail.price > 0
+        and not detail.halted
+    ):
         price = float(detail.price)
     elif not strict_live_quotes and valid_bars:
         price = float(valid_bars[-1].close)
@@ -145,31 +160,55 @@ def compute_intraday_metrics(
     prev_close = resolve_prior_close(sym, as_of, market_data, quote_detail=detail)
 
     open_price: float | None = None
-    if detail is not None and detail.open_price is not None and detail.open_price > 0:
+    if (
+        detail is not None
+        and detail.open_price is not None
+        and math.isfinite(detail.open_price)
+        and detail.open_price > 0
+    ):
         open_price = float(detail.open_price)
-    elif not strict_live_quotes and valid_bars and valid_bars[-1].date[:10] == cutoff and valid_bars[-1].open > 0:
+    elif (
+        not strict_live_quotes
+        and valid_bars
+        and valid_bars[-1].date[:10] == cutoff
+        and math.isfinite(valid_bars[-1].open)
+        and valid_bars[-1].open > 0
+    ):
         open_price = float(valid_bars[-1].open)
 
     vwap_price: float | None = None
-    if detail is not None and detail.vwap is not None and detail.vwap > 0:
+    if detail is not None and detail.vwap is not None and math.isfinite(detail.vwap) and detail.vwap > 0:
         vwap_price = float(detail.vwap)
-    elif not strict_live_quotes and valid_bars and valid_bars[-1].date[:10] == cutoff and valid_bars[-1].vwap:
+    elif (
+        not strict_live_quotes
+        and valid_bars
+        and valid_bars[-1].date[:10] == cutoff
+        and valid_bars[-1].vwap is not None
+        and math.isfinite(valid_bars[-1].vwap)
+        and valid_bars[-1].vwap > 0
+    ):
         vwap_price = float(valid_bars[-1].vwap)
 
     change_pct: float | None = None
     if price is not None:
-        if detail is not None and detail.change_pct is not None:
+        if detail is not None and detail.change_pct is not None and math.isfinite(detail.change_pct):
             change_pct = float(detail.change_pct)
         elif prev_close is not None and prev_close > 0:
-            change_pct = ((price / prev_close) - 1.0) * 100.0
+            raw_chg = ((price / prev_close) - 1.0) * 100.0
+            if math.isfinite(raw_chg):
+                change_pct = raw_chg
 
     from_open_pct: float | None = None
     if price is not None and open_price is not None and open_price > 0:
-        from_open_pct = ((price / open_price) - 1.0) * 100.0
+        raw_open = ((price / open_price) - 1.0) * 100.0
+        if math.isfinite(raw_open):
+            from_open_pct = raw_open
 
     from_vwap_pct: float | None = None
     if price is not None and vwap_price is not None and vwap_price > 0:
-        from_vwap_pct = ((price / vwap_price) - 1.0) * 100.0
+        raw_vwap = ((price / vwap_price) - 1.0) * 100.0
+        if math.isfinite(raw_vwap):
+            from_vwap_pct = raw_vwap
 
     return {
         "price": price,
@@ -201,7 +240,11 @@ def evaluate_structural_trend(
         bars = _completed_daily_bars(market_data.get(bench), as_of)
         if not bars:
             # Allow using bars <= as_of if no strictly prior bars exist (e.g., short synthetic series)
-            raw = [b for b in (market_data.get(bench) or []) if b.close > 0 and b.date[:10] <= as_of[:10]]
+            raw = [
+                b
+                for b in (market_data.get(bench) or [])
+                if math.isfinite(b.close) and b.close > 0 and b.date[:10] <= as_of[:10]
+            ]
             bars = raw
         if len(bars) < 20:
             continue

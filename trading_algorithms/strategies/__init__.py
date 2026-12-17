@@ -1,4 +1,4 @@
-"""Strategy registry and public exports for trading_algorithms (12 strategies)."""
+"""Strategy registry and public exports for trading_algorithms (13 strategies)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from trading_algorithms.strategies.intraday_market_reactive import (
     IntradayMarketReactiveStrategy,
     IntradayMarketReactiveV2Baseline,
 )
+from trading_algorithms.strategies.leveraged_trend_sleeve import LeveragedTrendSleeveStrategy
 from trading_algorithms.strategies.ontap_quant_picks import OnTapQuantPicksStrategy
 from trading_algorithms.strategies.opening_range_breakout import OpeningRangeBreakoutStrategy
 from trading_algorithms.strategies.relative_strength_rotation import RelativeStrengthRotationStrategy
@@ -36,6 +37,7 @@ STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     VolatilityContractionBreakoutStrategy.strategy_id: VolatilityContractionBreakoutStrategy,
     EventDrivenMomentumStrategy.strategy_id: EventDrivenMomentumStrategy,
     BearMarketTacticalStrategy.strategy_id: BearMarketTacticalStrategy,
+    LeveragedTrendSleeveStrategy.strategy_id: LeveragedTrendSleeveStrategy,
     # Comparison-only v2 baseline
     IntradayMarketReactiveV2Baseline.strategy_id: IntradayMarketReactiveV2Baseline,
 }
@@ -51,7 +53,7 @@ def get_strategy(strategy_id: str, params: dict[str, Any] | None = None) -> Base
 
 
 def list_default_strategies() -> list[BaseStrategy]:
-    """Return instances of all 12 registered strategies (excluding comparison-only v2 baseline)."""
+    """Return instances of all registered strategies (excluding comparison-only v2 baseline)."""
     return [
         cls()
         for sid, cls in STRATEGY_REGISTRY.items()
@@ -74,6 +76,7 @@ __all__ = [
     "VolatilityContractionBreakoutStrategy",
     "EventDrivenMomentumStrategy",
     "BearMarketTacticalStrategy",
+    "LeveragedTrendSleeveStrategy",
     "STRATEGY_REGISTRY",
     "get_strategy",
     "list_default_strategies",

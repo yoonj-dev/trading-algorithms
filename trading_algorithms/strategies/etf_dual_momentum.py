@@ -34,12 +34,16 @@ class ETFDualMomentumStrategy(BaseStrategy):
         "annualize_momentum": True,
         "max_per_underlying_group": 1,
         "abs_momentum_min_pct": 0.0,
+        "score_hysteresis_pct": 0.0,
+        "rebalance_drift_threshold_pct": 0.0,
+        "trend_sma_period": 0,
         "use_etf_api_regime_filter": True,
         "use_etf_api_consensus": True,
         "use_etf_api_dynamic_universe": True,
         "etf_api_top_k": 15,
         "vix_risk_off_threshold": 28.0,
         "enable_emergency_risk_reduction": True,
+        "emergency_on_crisis_only_in_bear": True,
         "enforce_feed_freshness": True,
         "max_feed_age_hours": 48.0,
         "capital_allocation_pct": 1.0,
@@ -48,14 +52,31 @@ class ETFDualMomentumStrategy(BaseStrategy):
     }
 
     @staticmethod
+    def _valid_price(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if (math.isfinite(num) and num > 0.0) else None
+
+    @staticmethod
     def _annualize_return_pct(ret_pct: float, lookback_days: int) -> float:
         """Convert a period return (%) over `lookback_days` trading days to an annualized rate (%)."""
+        if not math.isfinite(ret_pct):
+            return 0.0
         if lookback_days <= 0:
-            return ret_pct
+            return max(-100.0, min(500.0, ret_pct))
         gross = 1.0 + (ret_pct / 100.0)
         if gross <= 0.0:
             return -100.0
-        ann = (gross ** (252.0 / float(lookback_days))) - 1.0
+        try:
+            ann = (gross ** (252.0 / float(lookback_days))) - 1.0
+        except OverflowError:
+            return 500.0
+        if not math.isfinite(ann):
+            return 500.0 if ann > 0 else -100.0
         return max(-100.0, min(500.0, ann * 100.0))
 
     @staticmethod
@@ -102,6 +123,13 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 return True, "first_trading_bar_of_month"
             return False, "mid_month_hold"
 
+        if freq == "biweekly":
+            cur_iso = d_cur.isocalendar()
+            prev_iso = d_prev.isocalendar()
+            if cur_iso[:2] != prev_iso[:2] and (cur_iso[1] % 2 == 1):
+                return True, "first_trading_bar_of_biweek"
+            return False, "mid_biweek_hold"
+
         # Default: weekly (first trading bar of ISO week)
         if d_cur.isocalendar()[:2] != d_prev.isocalendar()[:2]:
             return True, "first_trading_bar_of_week"
@@ -122,8 +150,13 @@ class ETFDualMomentumStrategy(BaseStrategy):
         Rejects newly listed ETFs shorter than `min_history_bars` so short-history ETFs are not
         unfairly compared against long-history ETFs.
         """
+        bars = [b for b in bars if math.isfinite(b.close) and b.close > 0]
         if len(bars) < max(2, min_history_bars):
             return None, {}, {}
+
+        div_y = float(dividend_yield_pct)
+        if not math.isfinite(div_y):
+            div_y = 0.0
 
         parsed: list[tuple[int, float]] = []
         for k, w in raw_weights.items():
@@ -132,20 +165,24 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 wt = float(w)
             except (TypeError, ValueError):
                 continue
-            if 1 <= lb < len(bars) and wt > 0:
+            if 1 <= lb < len(bars) and math.isfinite(wt) and wt > 0:
                 parsed.append((lb, wt))
 
         if not parsed:
             lb = len(bars) - 1
             ret = calc_return_pct(bars, lb)
-            if ret is None:
+            if ret is None or not math.isfinite(ret):
                 return None, {}, {}
             eff_ret = cls._annualize_return_pct(ret, lb) if annualize else ret
-            eff_ret += max(0.0, float(dividend_yield_pct))
+            if not math.isfinite(eff_ret):
+                return None, {}, {}
+            eff_ret += max(0.0, div_y)
+            if not math.isfinite(eff_ret):
+                return None, {}, {}
             return eff_ret, {str(lb): 1.0}, {f"ret_{lb}d_pct": round(ret, 4)}
 
         weight_sum = sum(wt for _, wt in parsed)
-        if weight_sum <= 0:
+        if not math.isfinite(weight_sum) or weight_sum <= 0:
             return None, {}, {}
 
         norm_weights: dict[str, float] = {}
@@ -153,17 +190,21 @@ class ETFDualMomentumStrategy(BaseStrategy):
         score = 0.0
         for lb, wt in sorted(parsed, key=lambda item: item[0]):
             ret = calc_return_pct(bars, lb)
-            if ret is None:
+            if ret is None or not math.isfinite(ret):
                 continue
             nw = wt / weight_sum
+            comp_ret = cls._annualize_return_pct(ret, lb) if annualize else ret
+            if not (math.isfinite(nw) and math.isfinite(comp_ret)):
+                continue
             norm_weights[str(lb)] = round(nw, 4)
             lookback_returns[f"ret_{lb}d_pct"] = round(ret, 4)
-            comp_ret = cls._annualize_return_pct(ret, lb) if annualize else ret
             score += nw * comp_ret
 
-        if not norm_weights:
+        if not norm_weights or not math.isfinite(score):
             return None, {}, {}
-        score += max(0.0, float(dividend_yield_pct))
+        score += max(0.0, div_y)
+        if not math.isfinite(score):
+            return None, {}, {}
         return score, norm_weights, lookback_returns
 
     @staticmethod
@@ -205,6 +246,9 @@ class ETFDualMomentumStrategy(BaseStrategy):
         annualize_momentum = bool(params.get("annualize_momentum", True))
         max_per_group = max(1, int(params.get("max_per_underlying_group", 1)))
         abs_min_pct = float(params.get("abs_momentum_min_pct", 0.0))
+        score_hyst_pct = max(0.0, float(params.get("score_hysteresis_pct", 0.0)))
+        drift_tol = max(0.0, float(params.get("rebalance_drift_threshold_pct", 0.0)) / 100.0)
+        trend_sma_period = max(0, int(params.get("trend_sma_period", 0)))
         use_regime_filter = bool(params.get("use_etf_api_regime_filter", True))
         use_consensus = bool(params.get("use_etf_api_consensus", True))
         use_dynamic_universe = bool(params.get("use_etf_api_dynamic_universe", True))
@@ -239,28 +283,40 @@ class ETFDualMomentumStrategy(BaseStrategy):
                     seen_u.add(sym)
 
         strategy_symbols = set(effective_universe) | {safe_asset, "TLT", "SGOV"}
-        relevant_bars: dict[str, list[OHLCVBar]] = {
-            sym: bars_up_to(market_data.get(sym), as_of)
-            for sym in strategy_symbols
-            if market_data.get(sym)
-        }
+        relevant_bars: dict[str, list[OHLCVBar]] = {}
+        for sym in strategy_symbols:
+            if market_data.get(sym):
+                clean_bars = [
+                    b
+                    for b in bars_up_to(market_data.get(sym), as_of)
+                    if math.isfinite(b.close) and b.close > 0
+                ]
+                if clean_bars:
+                    relevant_bars[sym] = clean_bars
 
         owned_symbols = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
-            if float(pos.qty) > 0 and self.is_owned_by_strategy(pos.owner_strategy_id, context=context)
+            if math.isfinite(float(pos.qty))
+            and float(pos.qty) > 0
+            and self.is_owned_by_strategy(pos.owner_strategy_id, context=context)
         }
 
         # Evaluate regime / emergency risk-reduction condition
         etf_regime = ((context.etf_regime if (context and etf_api_fresh) else {}) or {})
         market_regime_str = str(etf_regime.get("marketRegime") or "").strip().lower()
         high_vol = bool(etf_regime.get("highVolatility", False))
-        vix_val = context.vix if context else None
+        raw_vix = context.vix if context else None
+        vix_val = float(raw_vix) if (raw_vix is not None and math.isfinite(float(raw_vix))) else None
         live_regime = evaluate_market_regime(as_of, market_data, context)
 
         is_bear = market_regime_str == "bear"
-        is_vix_high = vix_val is not None and float(vix_val) >= vix_threshold
-        is_crisis = live_regime.regime == "CRISIS_HALT"
+        is_vix_high = vix_val is not None and vix_val >= vix_threshold
+        crisis_bear_only = bool(params.get("emergency_on_crisis_only_in_bear", True))
+        is_crisis = (
+            live_regime.regime == "CRISIS_HALT"
+            and (not crisis_bear_only or live_regime.structural_trend == "BEAR" or is_vix_high)
+        )
         emergency_triggered = bool(enable_emergency and (is_bear or is_vix_high or is_crisis))
 
         due, schedule_reason = self._is_eval_due(
@@ -282,18 +338,18 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 return []
 
         allocated_equity = self.strategy_allocated_equity(portfolio)
-        if allocated_equity <= 0:
+        if not math.isfinite(allocated_equity) or allocated_equity <= 0:
             return []
 
         # Resolve safe asset (primary SGOV -> fallback TLT if SGOV bars absent)
         resolved_safe: str | None = None
         for cand in (safe_asset, "TLT"):
             c_bars = relevant_bars.get(cand)
-            if c_bars and c_bars[-1].close > 0:
+            if c_bars and self._valid_price(c_bars[-1].close) is not None:
                 resolved_safe = cand
                 break
             pos = portfolio.positions.get(cand)
-            if pos and float(pos.current_price) > 0:
+            if pos and self._valid_price(pos.current_price) is not None:
                 resolved_safe = cand
                 break
 
@@ -316,8 +372,9 @@ class ETFDualMomentumStrategy(BaseStrategy):
             if consensus_item and consensus_item.get("dividendYield") is not None:
                 try:
                     raw_dy = float(consensus_item["dividendYield"])
-                    # Support either decimal (0.035) or percent (3.5)
-                    div_yield_pct = raw_dy * 100.0 if 0.0 < raw_dy < 0.25 else max(0.0, min(15.0, raw_dy))
+                    if math.isfinite(raw_dy):
+                        # Support either decimal (0.035) or percent (3.5)
+                        div_yield_pct = raw_dy * 100.0 if 0.0 < raw_dy < 0.25 else max(0.0, min(15.0, raw_dy))
                 except (TypeError, ValueError):
                     div_yield_pct = 0.0
 
@@ -328,7 +385,7 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 annualize=annualize_momentum,
                 dividend_yield_pct=div_yield_pct,
             )
-            if mom_score is None:
+            if mom_score is None or not math.isfinite(mom_score):
                 continue
 
             consensus_score: float | None = None
@@ -338,9 +395,11 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 raw_cs = consensus_item.get("score")
                 if raw_cs is not None:
                     try:
-                        consensus_score = float(raw_cs)
-                        norm_cs = consensus_score / 100.0 if consensus_score > 1.5 else consensus_score
-                        consensus_adj = max(-3.0, min(3.0, (norm_cs - 0.5) * 6.0))
+                        cs_num = float(raw_cs)
+                        if math.isfinite(cs_num):
+                            consensus_score = cs_num
+                            norm_cs = consensus_score / 100.0 if consensus_score > 1.5 else consensus_score
+                            consensus_adj = max(-3.0, min(3.0, (norm_cs - 0.5) * 6.0))
                     except (TypeError, ValueError):
                         consensus_score = None
                 raw_rank = consensus_item.get("filteredRank") or consensus_item.get("globalRank")
@@ -351,7 +410,22 @@ class ETFDualMomentumStrategy(BaseStrategy):
                         consensus_rank = None
 
             live_px = (context.live_quotes or {}).get(sym) if context else None
-            px = float(live_px) if (live_px is not None and float(live_px) > 0) else bars[-1].close
+            px = self._valid_price(live_px)
+            if px is None and bars:
+                px = self._valid_price(bars[-1].close)
+            if px is None:
+                continue
+            trend_ok = True
+            if trend_sma_period > 0 and len(bars) >= trend_sma_period:
+                sma_closes = [b.close for b in bars[-trend_sma_period:] if math.isfinite(b.close) and b.close > 0]
+                if len(sma_closes) == trend_sma_period:
+                    sma_val = sum(sma_closes) / float(trend_sma_period)
+                    if math.isfinite(sma_val):
+                        trend_ok = px >= sma_val
+            hyst_bonus = score_hyst_pct if sym in owned_symbols else 0.0
+            ranking_score = mom_score + consensus_adj + hyst_bonus
+            if not math.isfinite(ranking_score):
+                continue
             scored.append(
                 {
                     "symbol": sym,
@@ -359,7 +433,8 @@ class ETFDualMomentumStrategy(BaseStrategy):
                     "price": px,
                     "raw_momentum_pct": mom_score,
                     "dividend_yield_pct": round(div_yield_pct, 3),
-                    "ranking_score": mom_score + consensus_adj,
+                    "ranking_score": ranking_score,
+                    "trend_ok": trend_ok,
                     "active_weights": active_weights,
                     "returns": ret_map,
                     "consensus_score": consensus_score,
@@ -414,7 +489,7 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 for item in selected:
                     sym = item["symbol"]
                     selected_info[sym] = item
-                    if item["raw_momentum_pct"] > abs_min_pct:
+                    if item["raw_momentum_pct"] > abs_min_pct and item.get("trend_ok", True):
                         target_weights[sym] = target_weights.get(sym, 0.0) + slot_weight
                     else:
                         if resolved_safe is not None:
@@ -429,33 +504,41 @@ class ETFDualMomentumStrategy(BaseStrategy):
         # Build current prices for all involved symbols
         price_map: dict[str, float] = {item["symbol"]: item["price"] for item in scored}
         if resolved_safe and resolved_safe not in price_map:
-            live_s = (context.live_quotes or {}).get(resolved_safe) if context else None
-            if live_s is not None and float(live_s) > 0:
-                price_map[resolved_safe] = float(live_s)
+            live_s = self._valid_price((context.live_quotes or {}).get(resolved_safe) if context else None)
+            if live_s is not None:
+                price_map[resolved_safe] = live_s
             else:
                 s_bars = relevant_bars.get(resolved_safe)
-                if s_bars:
-                    price_map[resolved_safe] = s_bars[-1].close
+                s_bar_px = self._valid_price(s_bars[-1].close) if s_bars else None
+                if s_bar_px is not None:
+                    price_map[resolved_safe] = s_bar_px
                 elif resolved_safe in portfolio.positions:
-                    price_map[resolved_safe] = float(portfolio.positions[resolved_safe].current_price)
+                    pos_px = self._valid_price(portfolio.positions[resolved_safe].current_price)
+                    if pos_px is not None:
+                        price_map[resolved_safe] = pos_px
 
         for sym, pos in portfolio.positions.items():
             su = sym.strip().upper()
             if su in strategy_symbols and su not in price_map:
-                live_p = (context.live_quotes or {}).get(su) if context else None
-                if live_p is not None and float(live_p) > 0:
-                    price_map[su] = float(live_p)
+                live_p = self._valid_price((context.live_quotes or {}).get(su) if context else None)
+                if live_p is not None:
+                    price_map[su] = live_p
                 elif su in relevant_bars and relevant_bars[su]:
-                    price_map[su] = relevant_bars[su][-1].close
-                elif float(pos.current_price) > 0:
-                    price_map[su] = float(pos.current_price)
+                    b_px = self._valid_price(relevant_bars[su][-1].close)
+                    if b_px is not None:
+                        price_map[su] = b_px
+                else:
+                    pos_px = self._valid_price(pos.current_price)
+                    if pos_px is not None:
+                        price_map[su] = pos_px
 
         buffer_rate = 0.0020
         min_order_usd = 25.0
         sell_intents: list[OrderIntent] = []
         buy_intents: list[OrderIntent] = []
         # Never pre-credit unsettled sell proceeds
-        projected_bp = self.effective_buying_power(portfolio)
+        raw_bp = self.effective_buying_power(portfolio)
+        projected_bp = raw_bp if math.isfinite(raw_bp) else 0.0
 
         eval_symbols = sorted(
             set(target_weights.keys())
@@ -466,27 +549,47 @@ class ETFDualMomentumStrategy(BaseStrategy):
         # 1) Sells first (strictly owned positions only)
         for sym in eval_symbols:
             pos = portfolio.positions.get(sym)
-            if pos is None or float(pos.sellable_qty) <= 0:
+            if pos is None:
+                continue
+            cur_qty = float(pos.qty)
+            sellable_qty = float(pos.sellable_qty)
+            if not (math.isfinite(cur_qty) and math.isfinite(sellable_qty) and sellable_qty > 0):
                 continue
             if not self.is_owned_by_strategy(pos.owner_strategy_id, context=context):
                 continue
             if self.has_pending_order_for(portfolio, sym, side="sell"):
                 continue
             price = price_map.get(sym, 0.0)
-            if price <= 0:
+            if not math.isfinite(price) or price <= 0:
                 continue
 
-            cur_qty = float(pos.qty)
-            sellable_qty = float(pos.sellable_qty)
             tw = float(target_weights.get(sym, 0.0))
-            target_qty = math.floor((tw * allocated_equity) / price) if tw > 0 else 0
+            if not math.isfinite(tw) or tw < 0.0:
+                continue
+            cur_val = cur_qty * price
+            if not math.isfinite(cur_val):
+                continue
+            cur_weight = cur_val / allocated_equity
+            if not math.isfinite(cur_weight):
+                continue
+            if tw > 0.0 and drift_tol > 0.0 and abs(cur_weight - tw) < drift_tol:
+                continue
+            if tw > 0:
+                target_ratio = (tw * allocated_equity) / price
+                if not math.isfinite(target_ratio):
+                    continue
+                target_qty = math.floor(target_ratio)
+            else:
+                target_qty = 0
             sell_qty = min(sellable_qty, max(0.0, cur_qty - target_qty))
             if tw == 0.0 and sellable_qty >= 1.0:
                 sell_qty = math.floor(sellable_qty)
 
-            if sell_qty < 1.0:
+            if not math.isfinite(sell_qty) or sell_qty < 1.0:
                 continue
             notional = sell_qty * price
+            if not math.isfinite(notional):
+                continue
             if notional < min_order_usd and tw > 0:
                 continue
 
@@ -547,26 +650,42 @@ class ETFDualMomentumStrategy(BaseStrategy):
             reverse=True,
         )
         for sym, tw in buy_candidates:
-            if tw <= 0 or self.has_pending_order_for(portfolio, sym):
+            if not math.isfinite(tw) or tw <= 0 or self.has_pending_order_for(portfolio, sym):
                 continue
             price = price_map.get(sym, 0.0)
-            if price <= 0:
+            if not math.isfinite(price) or price <= 0:
                 continue
 
             pos = portfolio.positions.get(sym)
-            cur_qty = float(pos.qty) if (pos and self.is_owned_by_strategy(pos.owner_strategy_id, context=context)) else 0.0
+            raw_cur_qty = float(pos.qty) if (pos and self.is_owned_by_strategy(pos.owner_strategy_id, context=context)) else 0.0
+            if not math.isfinite(raw_cur_qty) or raw_cur_qty < 0.0:
+                continue
+            cur_qty = raw_cur_qty
             cur_val = cur_qty * price
+            if not math.isfinite(cur_val):
+                continue
+            cur_weight = cur_val / allocated_equity
+            if not math.isfinite(cur_weight):
+                continue
+            if cur_qty > 0 and drift_tol > 0.0 and abs(tw - cur_weight) < drift_tol:
+                continue
             target_val = tw * allocated_equity
             deficit = target_val - cur_val
-            if deficit < min_order_usd:
+            if not math.isfinite(deficit) or deficit < min_order_usd:
                 continue
 
             affordable_usd = min(deficit, projected_bp)
-            buy_qty = math.floor(affordable_usd / (price * (1.0 + buffer_rate)))
+            denom = price * (1.0 + buffer_rate)
+            if not (math.isfinite(affordable_usd) and math.isfinite(denom) and denom > 0):
+                continue
+            buy_ratio = affordable_usd / denom
+            if not math.isfinite(buy_ratio) or buy_ratio <= 0:
+                continue
+            buy_qty = math.floor(buy_ratio)
             if buy_qty < 1:
                 continue
             notional = buy_qty * price
-            if notional < min_order_usd:
+            if not math.isfinite(notional) or notional < min_order_usd:
                 continue
 
             projected_bp = max(0.0, projected_bp - notional * (1.0 + buffer_rate))

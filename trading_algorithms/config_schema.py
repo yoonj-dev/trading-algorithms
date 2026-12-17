@@ -318,6 +318,16 @@ STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
         ConfigFieldSpec("max_leveraged_exposure_pct", 0.15, "float", "ratio", "Shared leveraged ETF max weight (15%).", "leveraged_etf", 0.05, 0.15, label_ko="레버리지 최대 비중", description_ko="상승·하락 레버리지 통합 최대 한도(15%)."),
         ConfigFieldSpec("min_bear_signals", 3, "int", "count", "Minimum bearish confirmations required.", "selection", 2, 6, label_ko="최소 하락 확인 신호 수", description_ko="복수 하락 추세·폭·VWAP 확인 신호 개수."),
     ),
+    "leveraged_trend_sleeve": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Leveraged Trend Sleeve.", "activation", label_ko="전략 활성화", description_ko="추세 확인 기반 2x/3x 상승 레버리지 ETF 슬리브 신규 진입 허용."),
+        ConfigFieldSpec("priority", 24, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Allocated equity share (10-15% policy).", "allocation", 0.05, 0.15, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율(레버리지 한도 10~15%)."),
+        ConfigFieldSpec("risk_budget_pct", 2.0, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("leveraged_sleeve_target_pct", 0.15, "float", "ratio", "Leveraged ETF target weight (10-15%).", "leveraged_etf", 0.05, 0.15, label_ko="레버리지 목표 비중", description_ko="상승·하락 레버리지 통합 목표 비중(10~15%)."),
+        ConfigFieldSpec("max_leveraged_exposure_pct", 0.15, "float", "ratio", "Hard max leveraged ETF exposure (15%).", "leveraged_etf", 0.05, 0.15, label_ko="레버리지 최대 비중", description_ko="상승·하락 레버리지 통합 최대 한도(15%)."),
+        ConfigFieldSpec("trailing_stop_pct", 10.0, "float", "pct", "Trailing stop distance from peak (%).", "exits", 2.0, 25.0, label_ko="트레일링 스탑(%)", description_ko="고점 대비 레버리지 ETF 추적 손절 비율(%)."),
+        ConfigFieldSpec("vix_max_entry", 25.0, "float", "index", "Maximum VIX for new leveraged entries.", "regime", 15.0, 40.0, label_ko="진입 최대 VIX", description_ko="레버리지 신규 진입 허용 최대 VIX 임계치."),
+    ),
 }
 
 

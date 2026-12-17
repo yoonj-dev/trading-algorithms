@@ -48,10 +48,37 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         "min_rs_score": 45.0,
         "hard_stop_pct": 6.5,
         "atr_stop_mult": 2.0,
+        "enable_trailing_stop": False,
+        "trailing_activate_pct": 5.0,
+        "trailing_stop_pct": 3.5,
+        "market_trend_sma_period": 0,
+        "vix_max_entry": 99.0,
+        "require_above_sma50": False,
+        "min_slot_usd": 800.0,
         "use_quant_bonus": True,
         "enforce_position_ownership": True,
         "use_unsettled_sell_proceeds": False,
     }
+
+    @staticmethod
+    def _valid_price(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if (math.isfinite(num) and num > 0.0) else None
+
+    @staticmethod
+    def _finite_float(val: Any, default: float = 0.0) -> float:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return default
+        return num if math.isfinite(num) else default
 
     def generate_signals(
         self,
@@ -64,18 +91,39 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         universe = [str(s).strip().upper() for s in (params.get("universe") or CROSS_SECTOR_LIQUID_SEED) if str(s).strip()]
         entry_top_n = max(1, min(6, int(params.get("entry_top_n", 4))))
         exit_rank_th = max(entry_top_n + 1, int(params.get("exit_rank_threshold", 8)))
+        min_delta = max(0.0, float(params.get("min_rotation_score_delta", 6.0)))
         min_hold = max(0, int(params.get("min_holding_days", 3)))
         max_hold = max(min_hold + 1, int(params.get("max_holding_days", 20)))
         min_rs_score = float(params.get("min_rs_score", 45.0))
         hard_stop_pct = max(1.0, float(params.get("hard_stop_pct", 6.5)))
         atr_stop_mult = float(params.get("atr_stop_mult", 2.0))
+        enable_trail = bool(params.get("enable_trailing_stop", False))
+        trail_act_pct = max(0.0, float(params.get("trailing_activate_pct", 5.0))) if enable_trail else 0.0
+        trail_stop_pct = max(0.0, float(params.get("trailing_stop_pct", 3.5))) if enable_trail else 0.0
+        mkt_sma_period = max(0, int(params.get("market_trend_sma_period", 0)))
+        vix_max_entry = float(params.get("vix_max_entry", 99.0))
+        req_above_sma50 = bool(params.get("require_above_sma50", False))
+        min_slot_usd = max(0.0, float(params.get("min_slot_usd", 800.0)))
         use_quant = bool(params.get("use_quant_bonus", True))
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
         is_live_or_paper = exec_mode in ("live", "paper")
 
         regime = evaluate_market_regime(as_of, market_data, context)
-        spy_bars = bars_up_to(market_data.get("SPY"), as_of)
-        spy_rets = {lb: (calc_return_pct(spy_bars, lb) or 0.0) for lb in (5, 10, 20, 60)}
+        spy_bars = [
+            b
+            for b in bars_up_to(market_data.get("SPY"), as_of)
+            if math.isfinite(b.close) and b.close > 0
+        ]
+        spy_rets = {lb: self._finite_float(calc_return_pct(spy_bars, lb), 0.0) for lb in (5, 10, 20, 60)}
+        market_trend_ok = True
+        if mkt_sma_period > 0 and len(spy_bars) >= mkt_sma_period:
+            spy_sma = calc_sma(spy_bars, mkt_sma_period)
+            if spy_sma is not None and math.isfinite(spy_sma) and spy_bars[-1].close < spy_sma:
+                market_trend_ok = False
+        if context and context.vix is not None:
+            vix_val = float(context.vix)
+            if math.isfinite(vix_val) and vix_val >= vix_max_entry:
+                market_trend_ok = False
 
         # Quant bonus lookup
         quant_scores: dict[str, float] = {}
@@ -84,38 +132,55 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                 for item in context.top_picks.get(hz, []) or []:
                     if isinstance(item, dict) and item.get("passed_gate"):
                         t = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
-                        sc = float(item.get("score") or 0.0)
+                        sc = self._finite_float(item.get("score"), 0.0)
                         if t and sc > quant_scores.get(t, 0.0):
                             quant_scores[t] = sc
 
         # Rank all universe candidates
         ranked: list[dict[str, Any]] = []
         for sym in universe:
-            bars = bars_up_to(market_data.get(sym), as_of)
+            bars = [
+                b
+                for b in bars_up_to(market_data.get(sym), as_of)
+                if math.isfinite(b.close) and b.close > 0
+            ]
             if len(bars) < 22:
                 continue
             metrics = compute_intraday_metrics(sym, as_of, market_data, context)
-            px = float(metrics["price"] or bars[-1].close)
-            if px <= 0:
+            px = self._valid_price(metrics.get("price"))
+            if px is None:
+                px = self._valid_price(bars[-1].close)
+            if px is None:
                 continue
 
-            rs5 = (calc_return_pct(bars, 5) or 0.0) - spy_rets[5]
-            rs10 = (calc_return_pct(bars, 10) or 0.0) - spy_rets[10]
-            rs20 = (calc_return_pct(bars, 20) or 0.0) - spy_rets[20]
-            rs60 = ((calc_return_pct(bars, 60) or rs20) - spy_rets[60]) if len(bars) > 60 else rs20
+            rs5 = self._finite_float(calc_return_pct(bars, 5), 0.0) - spy_rets[5]
+            rs10 = self._finite_float(calc_return_pct(bars, 10), 0.0) - spy_rets[10]
+            rs20 = self._finite_float(calc_return_pct(bars, 20), 0.0) - spy_rets[20]
+            r60_raw = calc_return_pct(bars, 60) if len(bars) > 60 else None
+            rs60 = (self._finite_float(r60_raw, rs20) - spy_rets[60]) if (r60_raw is not None and math.isfinite(r60_raw)) else rs20
 
             sec_etf = get_gics_sector(sym)
-            sec_bars = bars_up_to(market_data.get(sec_etf), as_of) if sec_etf else []
-            sec_mom20 = calc_return_pct(sec_bars, 20) or 0.0
+            sec_bars = (
+                [b for b in bars_up_to(market_data.get(sec_etf), as_of) if math.isfinite(b.close) and b.close > 0]
+                if sec_etf
+                else []
+            )
+            sec_mom20 = self._finite_float(calc_return_pct(sec_bars, 20), 0.0)
 
-            hh60 = calc_highest_high(bars, min(60, len(bars))) or px
-            high_prox = (px / hh60) if hh60 > 0 else 0.0  # 1.0 = at 60d high
+            hh60_raw = calc_highest_high(bars, min(60, len(bars)))
+            hh60 = hh60_raw if (hh60_raw is not None and math.isfinite(hh60_raw) and hh60_raw > 0) else px
+            high_prox = (px / hh60) if (math.isfinite(px / hh60) and hh60 > 0) else 0.0  # 1.0 = at 60d high
 
-            vol5 = sum(b.volume for b in bars[-5:]) / 5.0 if len(bars) >= 5 else 0.0
-            vol20 = sum(b.volume for b in bars[-20:]) / 20.0 if len(bars) >= 20 else 0.0
-            vol_surge = (vol5 / vol20) if vol20 > 0 else 1.0
+            vol5_vals = [b.volume for b in bars[-5:] if math.isfinite(b.volume) and b.volume >= 0]
+            vol20_vals = [b.volume for b in bars[-20:] if math.isfinite(b.volume) and b.volume >= 0]
+            vol5 = (sum(vol5_vals) / float(len(vol5_vals))) if len(vol5_vals) == 5 else 0.0
+            vol20 = (sum(vol20_vals) / float(len(vol20_vals))) if len(vol20_vals) == 20 else 0.0
+            vol_surge = (vol5 / vol20) if (vol20 > 0 and math.isfinite(vol5 / vol20)) else 1.0
 
-            sma20 = calc_sma(bars, 20)
+            sma20_raw = calc_sma(bars, 20)
+            sma20 = sma20_raw if (sma20_raw is not None and math.isfinite(sma20_raw)) else None
+            sma50_raw = calc_sma(bars, 50)
+            sma50 = sma50_raw if (sma50_raw is not None and math.isfinite(sma50_raw)) else None
             q_bonus = min(10.0, max(0.0, (quant_scores.get(sym, 0.0) - 80.0) * 0.5))
             rs_composite = (
                 (rs5 * 0.20 + rs10 * 0.25 + rs20 * 0.35 + rs60 * 0.20) * 2.5
@@ -125,21 +190,27 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                 + q_bonus
                 + 40.0
             )
-            atr = calc_atr(bars, 14)
+            if not math.isfinite(rs_composite):
+                continue
+            atr_raw = calc_atr(bars, 14)
+            atr = atr_raw if (atr_raw is not None and math.isfinite(atr_raw)) else None
             ranked.append({
                 "symbol": sym, "price": px, "score": round(rs_composite, 2),
                 "rs20": round(rs20, 2), "high_prox": round(high_prox, 3),
-                "vol_surge": round(vol_surge, 2), "sma20": sma20, "atr": atr,
+                "vol_surge": round(vol_surge, 2), "sma20": sma20, "sma50": sma50, "atr": atr,
                 "above_sma20": bool(sma20 is None or px >= sma20),
+                "above_sma50": bool(sma50 is None or px >= sma50),
             })
 
         ranked.sort(key=lambda x: (-x["score"], x["symbol"]))
         rank_by_sym = {item["symbol"]: idx + 1 for idx, item in enumerate(ranked)}
         info_by_sym = {item["symbol"]: item for item in ranked}
+        top_cand_score = ranked[0]["score"] if ranked else 0.0
 
         buffer_rate = 0.0020
         min_order_usd = 25.0
-        projected_bp = self.effective_buying_power(portfolio)
+        raw_bp = self.effective_buying_power(portfolio)
+        projected_bp = raw_bp if (math.isfinite(raw_bp) and raw_bp > 0) else 0.0
         sell_intents: list[OrderIntent] = []
         exited: set[str] = set()
 
@@ -148,26 +219,45 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             sym = raw_sym.strip().upper()
             if not self.is_owned_by_strategy(pos.owner_strategy_id, context=context):
                 continue
-            if self.has_pending_order_for(portfolio, sym, side="sell") or float(pos.sellable_qty) < 1.0:
+            sellable_qty = float(pos.sellable_qty)
+            if (
+                self.has_pending_order_for(portfolio, sym, side="sell")
+                or not math.isfinite(sellable_qty)
+                or sellable_qty < 1.0
+            ):
                 continue
-            bars = bars_up_to(market_data.get(sym), as_of)
+            bars = [
+                b
+                for b in bars_up_to(market_data.get(sym), as_of)
+                if math.isfinite(b.close) and b.close > 0
+            ]
             info = info_by_sym.get(sym)
-            px = float(info["price"]) if info else float(pos.current_price)
-            if px <= 0:
+            px = self._valid_price(info["price"]) if info else self._valid_price(pos.current_price)
+            if px is None:
                 continue
-            avg_px = float(pos.avg_price or px)
+            avg_px = self._valid_price(pos.avg_price) or px
+            raw_peak = self._valid_price(pos.peak_price) or 0.0
+            peak_px = max(raw_peak, avg_px, px)
             atr = info["atr"] if info else (calc_atr(bars, 14) if bars else None)
+            if atr is not None and not math.isfinite(atr):
+                atr = None
             hold_days = count_trading_days_since(bars, pos.entry_date, as_of) if pos.entry_date else min_hold
             stop_px = max(avg_px * (1.0 - hard_stop_pct / 100.0), avg_px - atr_stop_mult * atr) if atr else avg_px * (1.0 - hard_stop_pct / 100.0)
-            if pos.initial_stop_loss and pos.initial_stop_loss > 0:
-                stop_px = max(stop_px, float(pos.initial_stop_loss))
+            init_sl = self._valid_price(pos.initial_stop_loss)
+            if init_sl is not None:
+                stop_px = max(stop_px, init_sl)
+            if trail_act_pct > 0 and trail_stop_pct > 0 and peak_px >= avg_px * (1.0 + trail_act_pct / 100.0):
+                stop_px = max(stop_px, peak_px * (1.0 - trail_stop_pct / 100.0))
 
             cur_rank = rank_by_sym.get(sym, 999)
+            cur_score = float(info["score"]) if info else 0.0
             reasons: list[str] = []
             if px <= stop_px:
                 reasons.append(f"stop_loss({px:.2f}<={stop_px:.2f})")
+            elif not market_trend_ok and info and not info["above_sma20"]:
+                reasons.append("market_trend_off_below_sma20")
             elif hold_days >= min_hold:
-                if cur_rank > exit_rank_th:
+                if cur_rank > exit_rank_th and (not info or (top_cand_score - cur_score) >= min_delta):
                     reasons.append(f"rank_drop({cur_rank}>{exit_rank_th})")
                 elif info and not info["above_sma20"] and info["rs20"] < 0:
                     reasons.append("trend_and_rs_breakdown")
@@ -175,8 +265,8 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                     reasons.append(f"max_hold_rotate({hold_days}d, rank={cur_rank})")
 
             if reasons:
-                qty = float(math.floor(float(pos.sellable_qty)))
-                if qty >= 1.0:
+                qty = float(math.floor(sellable_qty))
+                if math.isfinite(qty) and qty >= 1.0:
                     intent = self.build_intent(
                         symbol=sym, side="sell", qty=qty, price=px, context=context,
                         target_weight=0.0,
@@ -193,26 +283,33 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "top_ranked": ranked[:6], "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries:
+        if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries or not market_trend_ok:
             return sell_intents
         if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
             return sell_intents
 
         allocated_equity = self.strategy_allocated_equity(portfolio)
-        if allocated_equity <= 0:
+        if not math.isfinite(allocated_equity) or allocated_equity <= 0 or projected_bp <= 0:
             return sell_intents
 
         owned_held = {
             s.strip().upper() for s, p in portfolio.positions.items()
-            if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
+            if math.isfinite(float(p.qty)) and float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         }
-        available_slots = max(0, entry_top_n - len(owned_held))
+        # Dynamic slot concentration for smaller accounts to avoid integer-share starvation (H2)
+        eff_top_n = entry_top_n
+        if min_slot_usd > 0 and (allocated_equity / float(entry_top_n)) < min_slot_usd:
+            eff_top_n = max(1, min(entry_top_n, int(allocated_equity // min_slot_usd)))
+        available_slots = max(0, eff_top_n - len(owned_held))
         if available_slots <= 0:
             return sell_intents
 
-        slot_weight = (1.0 / float(entry_top_n)) * regime.size_multiplier
+        slot_weight = (1.0 / float(eff_top_n)) * regime.size_multiplier
+        if not math.isfinite(slot_weight) or slot_weight <= 0:
+            return sell_intents
         buy_intents: list[OrderIntent] = []
-        for cand in ranked[:entry_top_n]:
+        pool_limit = max(eff_top_n, entry_top_n * 2)
+        for cand in ranked[:pool_limit]:
             if len(buy_intents) >= available_slots:
                 break
             sym = cand["symbol"]
@@ -220,10 +317,23 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                 continue
             if cand["score"] < min_rs_score or not cand["above_sma20"]:
                 continue
-            px = cand["price"]
+            if req_above_sma50 and not cand["above_sma50"]:
+                continue
+            px = self._valid_price(cand.get("price"))
+            if px is None:
+                continue
             alloc_usd = min(allocated_equity * slot_weight, projected_bp)
-            qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))
-            if qty < 1.0 or qty * px < min_order_usd:
+            denom = px * (1.0 + buffer_rate)
+            if not (math.isfinite(alloc_usd) and alloc_usd > 0 and math.isfinite(denom) and denom > 0):
+                continue
+            buy_ratio = alloc_usd / denom
+            if not math.isfinite(buy_ratio) or buy_ratio <= 0:
+                continue
+            qty = float(math.floor(buy_ratio))
+            if not math.isfinite(qty) or qty < 1.0:
+                continue
+            notional = qty * px
+            if not math.isfinite(notional) or notional < min_order_usd:
                 continue
             projected_bp = max(0.0, projected_bp - qty * px * (1.0 + buffer_rate))
             atr = cand["atr"]

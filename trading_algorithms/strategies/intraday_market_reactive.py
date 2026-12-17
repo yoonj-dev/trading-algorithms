@@ -594,6 +594,8 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         for sym in candidates_pool:
             if sym in occupied_slots or sym in exited_symbols or sym in stopped_out_today:
                 continue
+            if is_leveraged_etf(sym):
+                continue
 
             if use_earnings_blackout and context and context.earnings_by_ticker:
                 ev = context.earnings_by_ticker.get(sym)
@@ -807,7 +809,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     available_buying_power=min(projected_bp, allocated_equity),
                     regime_size_multiplier=regime.size_multiplier * alloc_scale,
                     risk_per_trade_pct=rpt_pct,
-                    max_single_position_pct=float(params.get("max_single_position_pct", 0.18)) * alloc_scale,
+                    max_single_position_pct=float(params.get("max_single_position_pct", 0.18)),
                     max_sector_exposure_pct=float(params.get("max_sector_exposure_pct", 0.35)),
                     max_sub_industry_exposure_pct=float(params.get("max_sub_industry_exposure_pct", 0.25)),
                     max_gross_exposure_pct=float(params.get("max_gross_exposure_pct", 0.95)),
@@ -898,7 +900,6 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             bool(params.get("enable_leveraged_intraday_sleeve", False))
             and regime.regime == "RISK_ON_TREND"
             and not lev_near_close
-            and len(buy_intents) < available_slots
             and projected_bp >= min_order_usd
         ):
             max_lev_pct = min(0.15, max(0.0, float(params.get("max_leveraged_exposure_pct", 0.15))))

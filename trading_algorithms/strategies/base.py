@@ -101,7 +101,7 @@ def bars_up_to(bars: list[OHLCVBar] | None, as_of: str) -> list[OHLCVBar]:
     if not bars:
         return []
     cutoff = as_of[:10]
-    filtered = [b for b in bars if b.date[:10] <= cutoff and b.close > 0]
+    filtered = [b for b in bars if b.date[:10] <= cutoff and math.isfinite(b.close) and b.close > 0]
     if len(filtered) >= 2:
         for i in range(1, len(filtered)):
             if filtered[i].date < filtered[i - 1].date:
@@ -114,8 +114,11 @@ def calc_sma(bars: list[OHLCVBar], period: int) -> float | None:
     """Compute simple moving average of close prices over the trailing `period` bars."""
     if period <= 0 or len(bars) < period:
         return None
-    window = bars[-period:]
-    return sum(b.close for b in window) / float(period)
+    closes = [b.close for b in bars[-period:] if math.isfinite(b.close) and b.close > 0]
+    if len(closes) < period:
+        return None
+    val = sum(closes) / float(period)
+    return val if math.isfinite(val) else None
 
 
 def calc_atr(bars: list[OHLCVBar], period: int = 14) -> float | None:
@@ -127,14 +130,24 @@ def calc_atr(bars: list[OHLCVBar], period: int = 14) -> float | None:
     for i in range(start_idx, len(bars)):
         cur = bars[i]
         prev = bars[i - 1]
-        high = cur.high if cur.high > 0 else cur.close
-        low = cur.low if cur.low > 0 else cur.close
+        if not (
+            math.isfinite(cur.close)
+            and cur.close > 0
+            and math.isfinite(prev.close)
+            and prev.close > 0
+        ):
+            return None
+        high = cur.high if (math.isfinite(cur.high) and cur.high > 0) else cur.close
+        low = cur.low if (math.isfinite(cur.low) and cur.low > 0) else cur.close
         prev_close = prev.close
         tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        if not math.isfinite(tr):
+            return None
         trs.append(max(0.0, tr))
     if not trs:
         return None
-    return sum(trs) / float(len(trs))
+    val = sum(trs) / float(len(trs))
+    return val if math.isfinite(val) else None
 
 
 def calc_highest_high(bars: list[OHLCVBar], lookback: int) -> float | None:
@@ -142,7 +155,15 @@ def calc_highest_high(bars: list[OHLCVBar], lookback: int) -> float | None:
     if lookback <= 0 or len(bars) < lookback:
         return None
     window = bars[-lookback:]
-    return max((b.high if b.high > 0 else b.close) for b in window)
+    vals = [
+        b.high if (math.isfinite(b.high) and b.high > 0) else b.close
+        for b in window
+        if math.isfinite(b.close) and b.close > 0
+    ]
+    if len(vals) < lookback:
+        return None
+    res = max(vals)
+    return res if math.isfinite(res) else None
 
 
 def calc_return_pct(bars: list[OHLCVBar], lookback: int) -> float | None:
@@ -151,9 +172,15 @@ def calc_return_pct(bars: list[OHLCVBar], lookback: int) -> float | None:
         return None
     base_close = bars[-1 - lookback].close
     cur_close = bars[-1].close
-    if base_close <= 0:
+    if not (
+        math.isfinite(base_close)
+        and base_close > 0
+        and math.isfinite(cur_close)
+        and cur_close > 0
+    ):
         return None
-    return ((cur_close / base_close) - 1.0) * 100.0
+    ret = ((cur_close / base_close) - 1.0) * 100.0
+    return ret if math.isfinite(ret) else None
 
 
 def calc_rsi(bars: list[OHLCVBar], period: int = 14) -> float | None:

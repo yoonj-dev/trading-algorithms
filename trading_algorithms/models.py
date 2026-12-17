@@ -218,6 +218,8 @@ class BacktestConfig:
     cooldown_trading_days: int = 2
     min_order_usd: float = 25.0
     fill_at: str = "next_open"  # "next_open" | "close"
+    sell_sec_bps: float = 0.0
+    flatten_leveraged_eod: bool = True
 
 
 @dataclass(slots=True)

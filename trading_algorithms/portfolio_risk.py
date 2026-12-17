@@ -32,8 +32,9 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "volatility_contraction_breakout": 1.0,
         "event_driven_momentum": 1.0,
         "bear_market_tactical": 0.0,
+        "leveraged_trend_sleeve": 1.0,
     },
-    "CHOPPY_NEUTRAL": {
+    "NEUTRAL_ROTATION": {
         "intraday_market_reactive": 0.6,
         "ontap_quant_picks": 0.7,
         "swing_trend_following": 0.5,
@@ -46,6 +47,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "volatility_contraction_breakout": 0.6,
         "event_driven_momentum": 0.8,
         "bear_market_tactical": 0.0,
+        "leveraged_trend_sleeve": 1.0,
     },
     "RISK_OFF_DEFENSIVE": {
         "intraday_market_reactive": 0.0,
@@ -60,6 +62,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "volatility_contraction_breakout": 0.0,
         "event_driven_momentum": 0.4,
         "bear_market_tactical": 1.0,
+        "leveraged_trend_sleeve": 0.5,
     },
     "CRISIS_HALT": {
         "intraday_market_reactive": 0.0,
@@ -74,6 +77,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "volatility_contraction_breakout": 0.0,
         "event_driven_momentum": 0.0,
         "bear_market_tactical": 0.8,
+        "leveraged_trend_sleeve": 0.0,
     },
 }
 
@@ -172,7 +176,8 @@ def compute_portfolio_risk_snapshot(
         if stop_px is not None and stop_px > 0 and ref_px > stop_px:
             pos_risk = float(pos.qty) * (ref_px - float(stop_px))
         elif ref_px > 0:
-            pos_risk = mv * (default_stop_pct / 100.0) * lev
+            eff_def_stop = 0.0 if sym in ("SGOV", "BIL", "SHV") else default_stop_pct
+            pos_risk = mv * (eff_def_stop / 100.0) * lev
         else:
             pos_risk = 0.0
         open_risk += pos_risk
@@ -206,7 +211,8 @@ def compute_portfolio_risk_snapshot(
         if order.stop_loss is not None and order.stop_loss > 0 and order.limit_price > order.stop_loss:
             ord_risk = rem_qty * (order.limit_price - order.stop_loss)
         else:
-            ord_risk = rem_val * (default_stop_pct / 100.0) * lev
+            eff_def_stop = 0.0 if sym in ("SGOV", "BIL", "SHV") else default_stop_pct
+            ord_risk = rem_val * (eff_def_stop / 100.0) * lev
         open_risk += ord_risk
 
         owner = str(order.owner_strategy_id or "unassigned").strip() or "unassigned"
@@ -272,6 +278,7 @@ class PortfolioCoordinator:
         correlation_threshold: float = 0.80,
         correlation_lookback_days: int = 30,
         apply_regime_suitability: bool = False,
+        exempt_leveraged_from_sector_caps: bool = True,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
@@ -285,6 +292,7 @@ class PortfolioCoordinator:
         self.correlation_threshold = float(correlation_threshold)
         self.correlation_lookback_days = max(10, int(correlation_lookback_days))
         self.apply_regime_suitability = bool(apply_regime_suitability)
+        self.exempt_leveraged_from_sector_caps = bool(exempt_leveraged_from_sector_caps)
 
     def coordinate_with_report(
         self,
@@ -303,6 +311,28 @@ class PortfolioCoordinator:
 
         sec_used = dict(snap.sector_exposure_usd)
         sub_used = dict(snap.sub_industry_exposure_usd)
+        if self.exempt_leveraged_from_sector_caps:
+            # Subtract leveraged ETF notional from sector/sub-industry buckets so the
+            # dedicated 10-15% leveraged sleeve (strictly capped by rem_lev_usd) does not
+            # starve core unleveraged tech/sector holdings.
+            for s, pos in portfolio.positions.items():
+                if float(pos.qty) > 0 and is_leveraged_etf(s):
+                    eff_mv = max(0.0, float(pos.market_value_usd)) * get_leverage_factor(s)
+                    sc = get_gics_sector(s)
+                    if sc and sc in sec_used:
+                        sec_used[sc] = max(0.0, sec_used[sc] - eff_mv)
+                    sb = get_sub_industry(s)
+                    if sb and sb in sub_used:
+                        sub_used[sb] = max(0.0, sub_used[sb] - eff_mv)
+            for po in portfolio.pending_orders or ():
+                if po.side.strip().lower() == "buy" and po.status in ("open", "partial") and po.remaining_notional_usd > 0 and is_leveraged_etf(po.symbol):
+                    eff_mv = po.remaining_notional_usd * get_leverage_factor(po.symbol)
+                    sc = get_gics_sector(po.symbol)
+                    if sc and sc in sec_used:
+                        sec_used[sc] = max(0.0, sec_used[sc] - eff_mv)
+                    sb = get_sub_industry(po.symbol)
+                    if sb and sb in sub_used:
+                        sub_used[sb] = max(0.0, sub_used[sb] - eff_mv)
         strat_exp_used = dict(snap.strategy_exposure_usd)
         strat_risk_used = dict(snap.strategy_open_risk_usd)
 
@@ -426,18 +456,29 @@ class PortfolioCoordinator:
                 continue
 
             lev = get_leverage_factor(sym)
+            is_lev = is_leveraged_etf(sym)
             eff_notional = notional * lev
-            if is_leveraged_etf(sym) and notional > rem_lev_usd + 1e-6:
+            if is_lev and notional > rem_lev_usd + 1e-6:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "LEVERAGED_ETF_CAP"})
                 continue
 
             sec = get_gics_sector(sym)
-            if sec and equity > 0 and (sec_used.get(sec, 0.0) + eff_notional) > equity * self.max_sector_exposure_pct + 1e-6:
+            if (
+                not (is_lev and self.exempt_leveraged_from_sector_caps)
+                and sec
+                and equity > 0
+                and (sec_used.get(sec, 0.0) + eff_notional) > equity * self.max_sector_exposure_pct + 1e-6
+            ):
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SECTOR_CONCENTRATION_CAP"})
                 continue
 
             sub = get_sub_industry(sym)
-            if sub and equity > 0 and (sub_used.get(sub, 0.0) + eff_notional) > equity * self.max_sub_industry_exposure_pct + 1e-6:
+            if (
+                not (is_lev and self.exempt_leveraged_from_sector_caps)
+                and sub
+                and equity > 0
+                and (sub_used.get(sub, 0.0) + eff_notional) > equity * self.max_sub_industry_exposure_pct + 1e-6
+            ):
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SUB_INDUSTRY_CONCENTRATION_CAP"})
                 continue
 
@@ -460,11 +501,12 @@ class PortfolioCoordinator:
                     continue
 
             sl = intent.indicators.get("stop_loss")
-            est_risk = (
-                float(intent.qty) * max(0.0, px - float(sl))
-                if (sl is not None and float(sl) > 0 and px > float(sl))
-                else notional * 0.035 * lev
-            )
+            if sl is not None and float(sl) > 0 and px > float(sl):
+                est_risk = float(intent.qty) * max(0.0, px - float(sl))
+            elif sym in ("SGOV", "BIL", "SHV"):
+                est_risk = 0.0
+            else:
+                est_risk = notional * 0.035 * lev
             if est_risk > rem_open_risk_usd + 1e-6:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "PORTFOLIO_OPEN_RISK_CAP"})
                 continue
@@ -489,9 +531,9 @@ class PortfolioCoordinator:
                 has_bull_lev = True
             if is_inverse_etf(sym):
                 has_bear_inv = True
-            if sec:
+            if sec and not (is_lev and self.exempt_leveraged_from_sector_caps):
                 sec_used[sec] = sec_used.get(sec, 0.0) + eff_notional
-            if sub:
+            if sub and not (is_lev and self.exempt_leveraged_from_sector_caps):
                 sub_used[sub] = sub_used.get(sub, 0.0) + eff_notional
 
         return report.accepted_sells + report.accepted_buys, report
