@@ -1,17 +1,11 @@
-"""Overhauled On Tap Quant Top Picks strategy with live intraday trend & regime confirmation.
-
-v2 upgrades over v1:
-  - Evaluates live intraday market regime (halts entries in CRISIS_HALT, scales size in RISK_OFF).
-  - Requires intraday trend confirmation (never buys falling knives down > max_intraday_drop_pct).
-  - Relaxes overly defensive `exclude_high_chasing_risk` default so leading momentum names aren't excluded.
-  - Tightens fallback stops and adds intraday laggard-cut protection on strong up-days.
-"""
+"""On Tap Quant Top Picks strategy (v3 — Freshness, Live RRR & Ownership Safety)."""
 
 from __future__ import annotations
 
 import math
 from typing import Any
 
+from trading_algorithms.data_quality import is_feed_fresh, validate_live_quote
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_sma, count_trading_days_since
@@ -28,13 +22,16 @@ def _safe_float(val: Any) -> float | None:
 
 
 class OnTapQuantPicksStrategy(BaseStrategy):
-    """Multi-horizon Stock on Tap quant top picks gated by live intraday tape confirmation."""
+    """Multi-horizon Stock on Tap quant top picks gated by live intraday tape confirmation (v3)."""
 
     strategy_id = "ontap_quant_picks"
-    display_name = "On Tap Quant Top Picks (Intraday-Gated)"
+    display_name = "On Tap Quant Top Picks (v3)"
+    holding_horizon = "short_swing"
+    overnight_hold_policy = "hold_overnight_with_stop"
     description = (
-        "Trades qualifying Stock on Tap multi-horizon quant top picks with live intraday "
-        "green/relative-strength confirmation, market regime scaling, and Alpha on Tap smart-money bonus."
+        "Trades fresh, qualifying Stock on Tap multi-horizon quant top picks with live intraday "
+        "confirmation, live-price Risk/Reward verification, market regime scaling, and capped "
+        "Alpha on Tap smart-money auxiliary bonus."
     )
     default_params: dict[str, Any] = {
         "horizons": ["short_term", "mid_term", "overall"],
@@ -44,6 +41,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         "multi_horizon_bonus": 4.0,
         "use_smart_money_bonus": True,
         "smart_money_bonus_pts": 5.0,
+        "max_external_bonus_pts": 8.0,
         "max_positions": 5,
         "position_size_pct": 0.14,
         "min_holding_days": 1,
@@ -54,20 +52,38 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         "vix_max": 28.0,
         "use_earnings_blackout": True,
         "earnings_blackout_days": 2,
-        # v2 intraday confirmation gates
         "require_intraday_confirmation": True,
         "min_intraday_change_pct": 0.0,
+        "enforce_feed_freshness": True,
+        "max_feed_age_hours": 24.0,
+        "max_quote_age_seconds": 180.0,
+        "max_spread_bps": 40.0,
+        "use_unsettled_sell_proceeds": False,
+        "enforce_position_ownership": True,
     }
+
+    def _is_owned_by_strategy(self, owner_strategy_id: str | None) -> bool:
+        if not bool(self.params.get("enforce_position_ownership", True)):
+            return True
+        if owner_strategy_id is None or str(owner_strategy_id).strip() == "":
+            return True
+        return str(owner_strategy_id).strip() == self.strategy_id
 
     @staticmethod
     def _collect_qualifying_picks(
         context: MarketContext | None,
         horizons: list[str],
         min_quant_score: float,
+        *,
+        enforce_freshness: bool = True,
+        max_feed_age_hours: float = 24.0,
     ) -> dict[str, dict[str, Any]]:
         merged: dict[str, dict[str, Any]] = {}
         if context is None or not context.top_picks:
             return merged
+        if enforce_freshness and context.statuses:
+            if not is_feed_fresh(context, "stock_api_top_picks", max_age_hours=max_feed_age_hours)[0]:
+                return merged
 
         for horizon in horizons:
             items = context.top_picks.get(horizon) or []
@@ -139,10 +155,11 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         horizons = [str(h).strip() for h in raw_horizons if str(h).strip()]
         min_quant_score = float(params.get("min_quant_score", 85.0))
         min_risk_reward = float(params.get("min_risk_reward", 1.2))
-        exclude_high_chasing = bool(params.get("exclude_high_chasing_risk", False))
+        exclude_high_chasing = bool(params.get("exclude_high_chasing_risk", True))
         multi_horizon_bonus = float(params.get("multi_horizon_bonus", 4.0))
         use_smart_money_bonus = bool(params.get("use_smart_money_bonus", True))
         smart_money_bonus_pts = float(params.get("smart_money_bonus_pts", 5.0))
+        max_external_bonus = float(params.get("max_external_bonus_pts", 8.0))
         max_positions = max(1, int(params.get("max_positions", 5)))
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.14)))
         min_holding_days = max(0, int(params.get("min_holding_days", 1)))
@@ -154,20 +171,40 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         earnings_blackout_days = max(0, int(params.get("earnings_blackout_days", 2)))
         require_intraday_conf = bool(params.get("require_intraday_confirmation", True))
         min_intraday_chg = float(params.get("min_intraday_change_pct", 0.0))
+        enforce_freshness = bool(params.get("enforce_feed_freshness", True))
+        max_feed_age_hours = float(params.get("max_feed_age_hours", 24.0))
+        max_quote_age = float(params.get("max_quote_age_seconds", 180.0))
+        max_spread_bps = float(params.get("max_spread_bps", 40.0))
+        use_unsettled_sell = bool(params.get("use_unsettled_sell_proceeds", False))
 
         regime = evaluate_market_regime(as_of, market_data, context)
         buffer_rate = 0.0020
         min_order_usd = 25.0
 
-        qualifying = self._collect_qualifying_picks(context, horizons, min_quant_score)
+        qualifying = self._collect_qualifying_picks(
+            context,
+            horizons,
+            min_quant_score,
+            enforce_freshness=enforce_freshness,
+            max_feed_age_hours=max_feed_age_hours,
+        )
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
-        projected_bp = float(portfolio.buying_power_usd)
+        projected_bp = max(
+            0.0,
+            float(portfolio.buying_power_usd) - float(portfolio.reserved_buying_power_usd),
+        )
+        pending_sells = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
+        pending_buys = {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}
 
         # 1) Exits
         for raw_sym, pos in sorted(portfolio.positions.items()):
             sym = raw_sym.strip().upper()
+            if not self._is_owned_by_strategy(pos.owner_strategy_id):
+                continue
+            if sym in pending_sells:
+                continue
             sellable_qty = float(pos.sellable_qty)
             if sellable_qty < 1.0:
                 continue
@@ -187,12 +224,14 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             if avg_price > 0:
                 fallback_sl = avg_price * (1.0 - fallback_stop_pct / 100.0)
                 if ref_stop is not None and ref_stop < avg_price:
-                    # Never allow a stop wider than fallback_stop_pct
                     stop_level = max(float(ref_stop), fallback_sl)
                 else:
                     stop_level = fallback_sl
             elif ref_stop is not None:
                 stop_level = float(ref_stop)
+
+            if pos.initial_stop_loss is not None and pos.initial_stop_loss > 0:
+                stop_level = max(stop_level or pos.initial_stop_loss, pos.initial_stop_loss)
 
             target_level: float | None = None
             if ref_target is not None and (avg_price <= 0 or ref_target > avg_price):
@@ -245,40 +284,59 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                             "target_level": round(target_level, 4) if target_level is not None else None,
                             "sma20": round(sma20, 4) if sma20 is not None else None,
                             "holding_days": holding_days,
+                            "holding_horizon": self.holding_horizon,
                         },
                         feeds_used=feeds,
                         confidence=0.85,
+                        is_risk_reducing=True,
                     )
                 )
                 exited_symbols.add(sym)
-                projected_bp += sell_qty * close * (1.0 - buffer_rate)
+                if use_unsettled_sell:
+                    projected_bp += sell_qty * close * (1.0 - buffer_rate)
 
         # 2) Entries
         total_equity = float(portfolio.total_equity_usd)
         if total_equity <= 0 or not qualifying or not regime.allow_new_entries:
             return sell_intents
 
+        acct = portfolio.account_risk
+        if acct is not None:
+            max_dl = float(params.get("max_daily_loss_pct", 2.5))
+            max_fail = int(params.get("max_consecutive_failures", 3))
+            max_trades = int(params.get("max_daily_trades", 12))
+            if (
+                acct.kill_switch_active
+                or (acct.daily_realized_pnl_pct + acct.daily_unrealized_pnl_pct) <= -abs(max_dl)
+                or acct.consecutive_order_failures >= max_fail
+                or acct.daily_trade_count >= max_trades
+            ):
+                return sell_intents
+
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
 
+        eff_max_pos = max(1, int(math.floor(max_positions * regime.max_positions_scale + 1e-9)))
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
-            if float(pos.qty) > 0 and s.strip().upper() not in exited_symbols
+            if float(pos.qty) > 0 and (not use_unsettled_sell or s.strip().upper() not in exited_symbols)
         }
-        available_slots = max(0, max_positions - len(active_held))
+        occupied_slots = active_held | pending_buys
+        available_slots = max(0, eff_max_pos - len(occupied_slots))
         if available_slots <= 0:
             return sell_intents
 
+        stopped_out_today = {s.strip().upper() for s in (acct.stopped_out_today if acct else set())}
+        sm_fresh = True
+        if enforce_freshness and context and context.statuses:
+            sm_fresh = is_feed_fresh(context, "alpha_on_tap", max_age_hours=max_feed_age_hours)[0]
+
         candidates: list[dict[str, Any]] = []
         for sym, pick in qualifying.items():
-            if sym in active_held or sym in exited_symbols:
+            if sym in occupied_slots or sym in exited_symbols or sym in stopped_out_today:
                 continue
             if exclude_high_chasing and pick.get("chasing_risk") == "HIGH":
-                continue
-
-            rrr = pick.get("risk_reward_ratio")
-            if rrr is not None and float(rrr) < min_risk_reward:
                 continue
 
             if use_earnings_blackout and context and context.earnings_by_ticker:
@@ -291,10 +349,21 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     except (TypeError, ValueError):
                         pass
 
+            detail = context.live_quote_details.get(sym) if context else None
+            if detail is not None:
+                q_res = validate_live_quote(
+                    detail,
+                    now_utc=(context.fetched_at or None) if context else None,
+                    max_age_seconds=max_quote_age,
+                    max_spread_bps=max_spread_bps,
+                    require_timestamp=False,
+                )
+                if not q_res.valid:
+                    continue
+
             metrics = compute_intraday_metrics(sym, as_of, market_data, context)
             day_chg = metrics["change_pct"]
 
-            # v2 Intraday confirmation: when live quotes exist, refuse falling stocks
             has_live = bool(context and (sym in context.live_quotes or sym in context.live_quote_details))
             if require_intraday_conf and has_live and day_chg is not None and day_chg < min_intraday_chg:
                 continue
@@ -311,18 +380,43 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             if close <= 0:
                 continue
 
+            # Recompute Risk/Reward at LIVE price
+            ref_stop = pick.get("stop_loss")
+            ref_target = pick.get("target")
+            eff_stop = (
+                max(float(ref_stop), close * (1.0 - fallback_stop_pct / 100.0))
+                if (ref_stop is not None and float(ref_stop) < close)
+                else close * (1.0 - fallback_stop_pct / 100.0)
+            )
+            eff_target = (
+                float(ref_target)
+                if (ref_target is not None and float(ref_target) > close)
+                else (close * (1.0 + fallback_tp_pct / 100.0) if ref_target is None else float(ref_target))
+            )
+            if ref_stop is not None or ref_target is not None:
+                risk_ps = close - eff_stop
+                reward_ps = eff_target - close
+                live_rrr = (reward_ps / risk_ps) if risk_ps > 0 else 0.0
+                if live_rrr < min_risk_reward:
+                    continue
+            else:
+                live_rrr = pick.get("risk_reward_ratio")
+                if live_rrr is not None and float(live_rrr) < min_risk_reward:
+                    continue
+
             entry_range = pick.get("entry_range")
             if isinstance(entry_range, list) and len(entry_range) >= 2:
                 hi = _safe_float(entry_range[1])
-                if hi is not None and hi > 0 and close > hi * 1.025:
+                if hi is not None and hi > 0 and close > hi * 1.01:
                     continue
 
             horizons_matched = list(pick["horizons_matched"])
             mh_bonus = multi_horizon_bonus if len(horizons_matched) >= 2 else 0.0
-            sm_hit = bool(use_smart_money_bonus and context and context.smart_money.get(sym))
+            sm_hit = bool(use_smart_money_bonus and sm_fresh and context and context.smart_money.get(sym))
             sm_bonus = smart_money_bonus_pts if sm_hit else 0.0
+            total_ext_bonus = min(max_external_bonus, mh_bonus + sm_bonus)
             intraday_bonus = max(0.0, min(6.0, day_chg * 1.5)) if day_chg is not None else 0.0
-            composite_score = float(pick["best_score"]) + mh_bonus + sm_bonus + intraday_bonus
+            composite_score = float(pick["best_score"]) + total_ext_bonus + intraday_bonus
 
             feeds = ["stock_api"]
             if bars:
@@ -341,9 +435,10 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     "best_score": float(pick["best_score"]),
                     "horizons_matched": horizons_matched,
                     "entry_reference": pick.get("entry_reference"),
-                    "stop_loss": pick.get("stop_loss"),
-                    "target": pick.get("target"),
-                    "risk_reward_ratio": rrr,
+                    "entry_range": entry_range,
+                    "stop_loss": round(eff_stop, 4),
+                    "target": round(eff_target, 4),
+                    "risk_reward_ratio": round(float(live_rrr), 2) if live_rrr is not None else None,
                     "chasing_risk": pick.get("chasing_risk") or "UNKNOWN",
                     "strategy_tag": pick.get("strategy_tag") or "",
                     "smart_money_hit": sm_hit,
@@ -387,6 +482,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                         "intraday_change_pct": cand["day_chg"],
                         "regime": regime.regime,
                         "entry_reference": cand["entry_reference"],
+                        "entry_range": cand["entry_range"],
                         "target": cand["target"],
                         "stop_loss": cand["stop_loss"],
                         "risk_reward_ratio": cand["risk_reward_ratio"],
@@ -394,6 +490,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                         "strategy_tag": cand["strategy_tag"],
                         "smart_money_hit": cand["smart_money_hit"],
                         "close": round(close, 4),
+                        "holding_horizon": self.holding_horizon,
+                        "overnight_hold_policy": self.overnight_hold_policy,
                     },
                     feeds_used=cand["feeds"],
                     confidence=min(0.95, max(0.55, cand["composite_score"] / 100.0)),

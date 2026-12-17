@@ -71,12 +71,22 @@ def test_dec16_replay_buys_chip_leaders_and_rejects_falling_defensives():
         total_equity_usd=10_000.0,
         positions={},
     )
+    # v2 baseline selects all 5 chip/tech leaders without sector caps or ATR anti-chasing
+    from trading_algorithms.strategies.intraday_market_reactive import IntradayMarketReactiveV2Baseline
+
+    v2_intents = IntradayMarketReactiveV2Baseline().generate_signals("2026-12-16", market_data, portfolio, context=ctx)
+    v2_bought = [it.symbol for it in v2_intents if it.side == "buy"]
+    assert len(v2_bought) == 5
+    assert set(v2_bought) == {"AMD", "NVDA", "AVGO", "ORCL", "META"}
+
+    # v3 buys non-extended leaders while enforcing ATR anti-chasing (skips +9.3% AMD) and 35% GICS sector cap
     strat = IntradayMarketReactiveStrategy()
     intents = strat.generate_signals("2026-12-16", market_data, portfolio, context=ctx)
 
     bought = [it.symbol for it in intents if it.side == "buy"]
-    assert len(bought) == 5
-    assert set(bought) == {"AMD", "NVDA", "AVGO", "ORCL", "META"}
+    assert len(bought) >= 3
+    assert {"ORCL", "NVDA", "META"}.issubset(set(bought))
+    assert "AMD" not in bought  # Anti-chasing ATR extension guard blocks +9.3% vertical spike
     assert "CMCSA" not in bought
     assert "ICE" not in bought
     assert "PDD" not in bought

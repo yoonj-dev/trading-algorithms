@@ -1,4 +1,4 @@
-"""Shared broker-agnostic data contracts for strategies, regime engine, risk rules, and backtesting."""
+"""Shared broker-agnostic data contracts for strategies, regime engine, risk rules, and evaluation (v3)."""
 
 from __future__ import annotations
 
@@ -16,11 +16,12 @@ class OHLCVBar:
     volume: float
     rsi: float | None = None
     mfi: float | None = None
+    vwap: float | None = None
 
 
 @dataclass(slots=True)
 class LiveQuote:
-    """Normalized intraday quote snapshot (broker-agnostic)."""
+    """Normalized intraday quote snapshot (broker-agnostic) with data-quality fields."""
 
     symbol: str
     price: float
@@ -30,7 +31,13 @@ class LiveQuote:
     low_price: float | None = None
     change_pct: float | None = None
     volume: float | None = None
-    as_of: str | None = None
+    as_of: str | None = None  # ISO-8601 UTC timestamp
+    bid: float | None = None
+    ask: float | None = None
+    vwap: float | None = None
+    avg_daily_volume: float | None = None
+    halted: bool = False
+    source: str = ""
 
 
 @dataclass(slots=True)
@@ -45,6 +52,24 @@ class Position:
     unrealized_pnl_usd: float
     entry_date: str | None = None
     peak_price: float | None = None
+    owner_strategy_id: str | None = None
+    initial_stop_loss: float | None = None
+
+
+@dataclass(slots=True)
+class AccountRiskState:
+    """Account-wide risk telemetry used to separate entry blocks from risk-reducing exits."""
+
+    daily_realized_pnl_pct: float = 0.0
+    daily_unrealized_pnl_pct: float = 0.0
+    consecutive_order_failures: int = 0
+    daily_trade_count: int = 0
+    kill_switch_active: bool = False
+    stopped_out_today: set[str] = field(default_factory=set)
+
+    @property
+    def daily_total_pnl_pct(self) -> float:
+        return self.daily_realized_pnl_pct + self.daily_unrealized_pnl_pct
 
 
 @dataclass(slots=True)
@@ -56,6 +81,10 @@ class PortfolioState:
     total_equity_usd: float
     positions: dict[str, Position] = field(default_factory=dict)
     source: str = "simulated"
+    pending_buy_symbols: set[str] = field(default_factory=set)
+    pending_sell_symbols: set[str] = field(default_factory=set)
+    reserved_buying_power_usd: float = 0.0
+    account_risk: AccountRiskState = field(default_factory=AccountRiskState)
 
 
 @dataclass(slots=True)
@@ -86,6 +115,7 @@ class MarketContext:
     live_quote_details: dict[str, LiveQuote] = field(default_factory=dict)
     market_regime: dict[str, Any] = field(default_factory=dict)
     market_session: dict[str, Any] = field(default_factory=dict)
+    regime_history: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -103,6 +133,7 @@ class OrderIntent:
     indicators: dict[str, Any] = field(default_factory=dict)
     feeds_used: list[str] = field(default_factory=list)
     confidence: float = 0.0
+    is_risk_reducing: bool = False
 
 
 @dataclass(slots=True)
@@ -120,6 +151,8 @@ class BacktestConfig:
     initial_capital_usd: float = 10000.0
     fee_bps: float = 10.0
     slippage_bps: float = 7.5
+    spread_bps: float = 5.0
+    partial_fill_rate: float = 1.0  # 1.0 = full fill; < 1.0 simulates partial fill
     start_date: str | None = None
     end_date: str | None = None
     cooldown_trading_days: int = 2
@@ -145,3 +178,11 @@ class BacktestResult:
     daily_equity_curve: list[dict[str, Any]] = field(default_factory=list)
     trades: list[dict[str, Any]] = field(default_factory=list)
     params: dict[str, Any] = field(default_factory=dict)
+    # Extended v3 evaluation metrics
+    win_rate_pct: float = 0.0
+    payoff_ratio: float = 0.0
+    profit_factor: float = 0.0
+    avg_market_exposure_pct: float = 0.0
+    max_consecutive_losses: int = 0
+    total_spread_cost_usd: float = 0.0
+    strategy_attribution: dict[str, float] = field(default_factory=dict)

@@ -1,10 +1,11 @@
-"""Swing Trend Following strategy (v2) with live quote awareness, regime gating, and ATR stops."""
+"""Swing Trend Following strategy (v3 — Completed Daily Bars, Regime Slot Scaling & Ownership Safety)."""
 
 from __future__ import annotations
 
 import math
 from typing import Any
 
+from trading_algorithms.data_quality import is_feed_fresh
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import (
@@ -18,13 +19,15 @@ from trading_algorithms.strategies.base import (
 
 
 class SwingTrendFollowingStrategy(BaseStrategy):
-    """Daily MA alignment & breakout swing strategy upgraded with live quote & regime gates."""
+    """Daily MA alignment & breakout swing strategy (v3)."""
 
     strategy_id = "swing_trend_following"
-    display_name = "Swing Trend Following (Regime-Gated)"
+    display_name = "Swing Trend Following (v3)"
+    holding_horizon = "multi_day_swing"
+    overnight_hold_policy = "hold_overnight_with_atr_stop"
     description = (
-        "Daily moving-average alignment and trend breakout with live quote awareness, "
-        "intraday market regime gating, ATR stop/trailing stop, and earnings/VIX filters."
+        "Multi-day swing trend breakout strategy using completed daily bars for MA/ATR/breakout "
+        "indicators, regime-scaled position slots, non-widening ATR stops, and ownership isolation."
     )
     default_params: dict[str, Any] = {
         "universe": ["AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "AVGO", "AMD", "ORCL", "COST"],
@@ -48,7 +51,37 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         "use_smart_money_bonus": False,
         "require_intraday_non_falling": True,
         "max_intraday_drop_pct": -0.5,
+        "exclude_incomplete_today_bar": True,
+        "use_unsettled_sell_proceeds": False,
+        "enforce_position_ownership": True,
+        "enforce_feed_freshness": True,
+        "max_feed_age_hours": 24.0,
     }
+
+    def _is_owned_by_strategy(self, owner_strategy_id: str | None) -> bool:
+        if not bool(self.params.get("enforce_position_ownership", True)):
+            return True
+        if owner_strategy_id is None or str(owner_strategy_id).strip() == "":
+            return True
+        return str(owner_strategy_id).strip() == self.strategy_id
+
+    @staticmethod
+    def _completed_daily_bars(
+        bars: list[OHLCVBar] | None,
+        as_of: str,
+        *,
+        exclude_incomplete_today: bool,
+        is_intraday_session: bool,
+    ) -> list[OHLCVBar]:
+        filtered = bars_up_to(bars, as_of)
+        if not filtered:
+            return []
+        if exclude_incomplete_today and is_intraday_session:
+            as_of_d = as_of[:10]
+            completed = [b for b in filtered if b.date[:10] < as_of_d]
+            if completed:
+                return completed
+        return filtered
 
     def generate_signals(
         self,
@@ -79,6 +112,22 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         use_smart_money_bonus = bool(params.get("use_smart_money_bonus", False))
         require_non_falling = bool(params.get("require_intraday_non_falling", True))
         max_intraday_drop = float(params.get("max_intraday_drop_pct", -0.5))
+        exclude_today = bool(params.get("exclude_incomplete_today_bar", True))
+        use_unsettled_sell = bool(params.get("use_unsettled_sell_proceeds", False))
+        enforce_freshness = bool(params.get("enforce_feed_freshness", True))
+        max_feed_age_hours = float(params.get("max_feed_age_hours", 24.0))
+
+        is_intraday_session = bool(
+            context is not None
+            and (
+                bool(context.live_quotes)
+                or bool(context.live_quote_details)
+                or (
+                    isinstance(context.market_session, dict)
+                    and context.market_session.get("session") in ("pre_market", "regular")
+                )
+            )
+        )
 
         regime = evaluate_market_regime(as_of, market_data, context)
         buffer_rate = 0.0020
@@ -86,16 +135,30 @@ class SwingTrendFollowingStrategy(BaseStrategy):
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
-        projected_bp = float(portfolio.buying_power_usd)
+        projected_bp = max(
+            0.0,
+            float(portfolio.buying_power_usd) - float(portfolio.reserved_buying_power_usd),
+        )
+        pending_sells = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
+        pending_buys = {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}
 
-        # 1) Exits (using live quote when available, else daily close)
+        # 1) Exits
         for raw_sym, pos in sorted(portfolio.positions.items()):
             sym = raw_sym.strip().upper()
+            if not self._is_owned_by_strategy(pos.owner_strategy_id):
+                continue
+            if sym in pending_sells:
+                continue
             sellable_qty = float(pos.sellable_qty)
             if sellable_qty < 1.0:
                 continue
 
-            bars = bars_up_to(market_data.get(sym), as_of)
+            bars = self._completed_daily_bars(
+                market_data.get(sym),
+                as_of,
+                exclude_incomplete_today=exclude_today,
+                is_intraday_session=is_intraday_session,
+            )
             if not bars:
                 continue
 
@@ -110,7 +173,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
             sma_slow = calc_sma(bars, slow_ma)
 
             holding_days = (
-                count_trading_days_since(bars, pos.entry_date, as_of)
+                count_trading_days_since(bars_up_to(market_data.get(sym), as_of), pos.entry_date, as_of)
                 if pos.entry_date
                 else min_holding_days
             )
@@ -118,6 +181,8 @@ class SwingTrendFollowingStrategy(BaseStrategy):
             peak_price = max(float(pos.peak_price or 0.0), avg_price, close)
 
             hard_stop = (avg_price - atr_stop_mult * atr) if (avg_price > 0 and atr is not None) else None
+            if pos.initial_stop_loss is not None and pos.initial_stop_loss > 0:
+                hard_stop = max(hard_stop or pos.initial_stop_loss, pos.initial_stop_loss)
             trailing_stop = (peak_price - atr_trail_mult * atr) if (peak_price > 0 and atr is not None) else None
 
             exit_reasons: list[str] = []
@@ -149,6 +214,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
                 "trailing_stop": round(trailing_stop, 4) if trailing_stop is not None else None,
                 f"sma_{slow_ma}": round(sma_slow, 4) if sma_slow is not None else None,
                 "regime": regime.regime,
+                "holding_horizon": self.holding_horizon,
             }
             intent = self.build_intent(
                 symbol=sym,
@@ -162,32 +228,55 @@ class SwingTrendFollowingStrategy(BaseStrategy):
                 feeds_used=["market_data"],
                 confidence=0.9 if hard_stop is not None and close < hard_stop else 0.8,
             )
+            intent.is_risk_reducing = True
             sell_intents.append(intent)
             exited_symbols.add(sym)
-            projected_bp += sell_qty * close * (1.0 - buffer_rate)
+            if use_unsettled_sell:
+                projected_bp += sell_qty * close * (1.0 - buffer_rate)
 
         # 2) Entries
         total_equity = float(portfolio.total_equity_usd)
         if total_equity <= 0 or not regime.allow_new_entries:
             return sell_intents
 
+        acct = portfolio.account_risk
+        if acct is not None:
+            max_dl = float(params.get("max_daily_loss_pct", 2.5))
+            max_fail = int(params.get("max_consecutive_failures", 3))
+            max_trades = int(params.get("max_daily_trades", 12))
+            if (
+                acct.kill_switch_active
+                or (acct.daily_realized_pnl_pct + acct.daily_unrealized_pnl_pct) <= -abs(max_dl)
+                or acct.consecutive_order_failures >= max_fail
+                or acct.daily_trade_count >= max_trades
+            ):
+                return sell_intents
+
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
 
+        eff_max_pos = max(1, int(math.floor(max_positions * regime.max_positions_scale + 1e-9)))
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
-            if float(pos.qty) > 0 and s.strip().upper() not in exited_symbols
+            if float(pos.qty) > 0 and (not use_unsettled_sell or s.strip().upper() not in exited_symbols)
         }
-        available_slots = max(0, max_positions - len(active_held))
+        occupied_slots = active_held | pending_buys
+        available_slots = max(0, eff_max_pos - len(occupied_slots))
         if available_slots <= 0:
             return sell_intents
+
+        stopped_out_today = {s.strip().upper() for s in (acct.stopped_out_today if acct else set())}
 
         top_picks_meta: dict[str, dict[str, Any]] = {}
         candidate_symbols: list[str] = list(universe)
         seen_candidates: set[str] = set(universe)
 
-        if use_top_picks and context and context.top_picks:
+        picks_fresh = True
+        if enforce_freshness and context and context.statuses:
+            picks_fresh = is_feed_fresh(context, "stock_api_top_picks", max_age_hours=max_feed_age_hours)[0]
+
+        if use_top_picks and picks_fresh and context and context.top_picks:
             picks_list = context.top_picks.get(top_picks_horizon, [])
             if isinstance(picks_list, list):
                 for item in picks_list:
@@ -211,7 +300,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         passing_entries: list[dict[str, Any]] = []
 
         for sym in candidate_symbols:
-            if sym in active_held or sym in exited_symbols:
+            if sym in occupied_slots or sym in exited_symbols or sym in stopped_out_today:
                 continue
 
             if use_earnings_blackout and context and context.earnings_by_ticker:
@@ -224,7 +313,12 @@ class SwingTrendFollowingStrategy(BaseStrategy):
                     except (TypeError, ValueError):
                         pass
 
-            bars = bars_up_to(market_data.get(sym), as_of)
+            bars = self._completed_daily_bars(
+                market_data.get(sym),
+                as_of,
+                exclude_incomplete_today=exclude_today,
+                is_intraday_session=is_intraday_session,
+            )
             if len(bars) < min_bars_required:
                 continue
 
@@ -330,18 +424,23 @@ class SwingTrendFollowingStrategy(BaseStrategy):
                 continue
 
             projected_bp = max(0.0, projected_bp - notional * (1.0 + buffer_rate))
+            init_stop = round(close - atr_stop_mult * cand["atr"], 4)
             indicators = {
                 "close": round(close, 4),
                 f"sma_{fast_ma}": round(cand["sma_fast"], 4),
                 f"sma_{slow_ma}": round(cand["sma_slow"], 4),
                 f"highest_high_{breakout_lookback}": round(cand["highest_high"], 4),
                 f"atr_{atr_period}": round(cand["atr"], 4),
-                "initial_stop": round(close - atr_stop_mult * cand["atr"], 4),
+                "stop_loss": init_stop,
+                "initial_stop": init_stop,
                 "vix": context.vix if context else None,
                 "regime": regime.regime,
+                "eff_max_positions": eff_max_pos,
                 "quant_score": cand["quant_score"],
                 "smart_money_bonus": cand["smart_money_hit"],
                 "smart_money_holders": cand["smart_money_holders"],
+                "holding_horizon": self.holding_horizon,
+                "overnight_hold_policy": self.overnight_hold_policy,
             }
             rationale_parts = [
                 f"Swing breakout {sym} [{regime.regime}]: SMA{fast_ma}({cand['sma_fast']:.2f})>SMA{slow_ma}({cand['sma_slow']:.2f})",
