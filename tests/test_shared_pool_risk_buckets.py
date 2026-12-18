@@ -238,3 +238,72 @@ def test_risk_bucket_caps_enforce_quant_5_15_leveraged_15_and_auto_resize_single
     assert classify_risk_bucket("relative_strength_rotation", "META") == RISK_BUCKET_CORE_SHARED
     assert report.risk_bucket_used_usd[RISK_BUCKET_EXTERNAL_QUANT] == pytest.approx(1500.0)
     assert report.risk_bucket_used_usd[RISK_BUCKET_LEVERAGED_INVERSE] == pytest.approx(1500.0)
+
+
+def test_rs_rotation_post_deposit_topup_scales_in_undersized_full_slots() -> None:
+    """When all entry_top_n slots hold pre-deposit small lots, RS Rotation emits top-up BUYs after a deposit."""
+    import datetime as dt
+    from trading_algorithms.strategies.relative_strength_rotation import RelativeStrengthRotationStrategy
+
+    leaders = ["PLTR", "META", "COHR", "WDC", "AVGO"]
+    base_date = dt.date(2026, 8, 3)
+
+    def _bars(start_px: float, step: float) -> list[OHLCVBar]:
+        out: list[OHLCVBar] = []
+        d = base_date
+        px = start_px
+        for _ in range(70):
+            while d.weekday() >= 5:
+                d += dt.timedelta(days=1)
+            out.append(
+                OHLCVBar(
+                    date=d.isoformat(),
+                    open=px,
+                    high=px * 1.01,
+                    low=px * 0.99,
+                    close=px,
+                    volume=2_000_000.0,
+                )
+            )
+            px += step
+            d += dt.timedelta(days=1)
+        return out
+
+    market_data: dict[str, list[OHLCVBar]] = {"SPY": _bars(500.0, 0.8), "QQQ": _bars(450.0, 0.8), "IWM": _bars(210.0, 0.3)}
+    for idx, sym in enumerate(leaders):
+        market_data[sym] = _bars(100.0, 1.8 - idx * 0.15)
+    as_of = market_data["SPY"][-1].date
+
+    positions = {}
+    for sym in leaders:
+        px = market_data[sym][-1].close
+        positions[sym] = Position(
+            symbol=sym,
+            exchange="OQ",
+            qty=2.0,
+            sellable_qty=2.0,
+            avg_price=px * 0.97,
+            current_price=px,
+            market_value_usd=2.0 * px,
+            unrealized_pnl_usd=2.0 * px * 0.03,
+            entry_date=market_data[sym][-5].date,
+            owner_strategy_id="relative_strength_rotation",
+        )
+    pf = _mk_portfolio(cash_usd=12000.0, positions=positions)
+    pf.as_of = as_of
+
+    strat = RelativeStrengthRotationStrategy(
+        params={
+            "enabled": True,
+            "capital_allocation_pct": 0.85,
+            "universe": leaders,
+            "entry_top_n": 5,
+            "allow_deposit_topup": True,
+            "topup_min_deficit_ratio": 0.40,
+        }
+    )
+    intents = strat.generate_signals(as_of, market_data, pf, context=MarketContext(fetched_at=f"{as_of}T15:00:00+00:00", vix=16.5))
+    topup_buys = [it for it in intents if it.side == "buy"]
+    assert len(topup_buys) >= 3
+    assert all(bool(it.indicators.get("is_topup")) for it in topup_buys)
+

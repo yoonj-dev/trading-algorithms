@@ -63,6 +63,8 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         "max_feed_universe_additions": 12,
         "enforce_position_ownership": True,
         "use_unsettled_sell_proceeds": False,
+        "allow_deposit_topup": True,
+        "topup_min_deficit_ratio": 0.40,
     }
 
     @staticmethod
@@ -362,19 +364,26 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         if min_slot_usd > 0 and (allocated_equity / float(entry_top_n)) < min_slot_usd:
             eff_top_n = max(1, min(entry_top_n, int(allocated_equity // min_slot_usd)))
         available_slots = max(0, eff_top_n - len(owned_held))
-        if available_slots <= 0:
+        allow_topup = bool(params.get("allow_deposit_topup", True))
+        topup_deficit_ratio = max(0.15, min(0.85, float(params.get("topup_min_deficit_ratio", 0.40))))
+        if available_slots <= 0 and not allow_topup:
             return sell_intents
 
         slot_weight = (1.0 / float(eff_top_n)) * regime.size_multiplier
         if not math.isfinite(slot_weight) or slot_weight <= 0:
             return sell_intents
+        target_slot_usd = allocated_equity * slot_weight
         buy_intents: list[OrderIntent] = []
+        new_slots_used = 0
         pool_limit = max(eff_top_n, entry_top_n * 2)
         for cand in ranked[:pool_limit]:
-            if len(buy_intents) >= available_slots:
-                break
             sym = cand["symbol"]
-            if sym in owned_held or sym in exited or self.has_pending_order_for(portfolio, sym):
+            is_topup = sym in owned_held
+            if not is_topup and new_slots_used >= available_slots:
+                continue
+            if is_topup and (not allow_topup or rank_by_sym.get(sym, 999) > eff_top_n):
+                continue
+            if sym in exited or self.has_pending_order_for(portfolio, sym):
                 continue
             if cand["score"] < min_rs_score or not cand["above_sma20"]:
                 continue
@@ -385,7 +394,14 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             px = self._valid_price(cand.get("price"))
             if px is None:
                 continue
-            alloc_usd = min(allocated_equity * slot_weight, projected_bp)
+            if is_topup:
+                cur_pos = portfolio.positions.get(sym)
+                cur_mv = max(0.0, float(cur_pos.market_value_usd)) if cur_pos is not None else 0.0
+                if target_slot_usd <= 0 or cur_mv >= target_slot_usd * (1.0 - topup_deficit_ratio):
+                    continue
+                alloc_usd = min(max(0.0, target_slot_usd - cur_mv), projected_bp)
+            else:
+                alloc_usd = min(target_slot_usd, projected_bp)
             denom = px * (1.0 + buffer_rate)
             if not (math.isfinite(alloc_usd) and alloc_usd > 0 and math.isfinite(denom) and denom > 0):
                 continue
@@ -399,6 +415,8 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             if not math.isfinite(notional) or notional < min_order_usd:
                 continue
             projected_bp = max(0.0, projected_bp - qty * px * (1.0 + buffer_rate))
+            if not is_topup:
+                new_slots_used += 1
             atr = cand["atr"]
             stop_loss = max(px * (1.0 - hard_stop_pct / 100.0), px - atr_stop_mult * atr) if atr else px * (1.0 - hard_stop_pct / 100.0)
             entry_feeds = ["market_data"]
@@ -407,12 +425,13 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             if cand.get("why_hit"):
                 entry_feeds.append("why_stock")
             why_tag = " +why" if cand.get("why_hit") else ""
+            act_verb = "top-up" if is_topup else "buy"
             buy_intents.append(
                 self.build_intent(
                     symbol=sym, side="buy", qty=qty, price=px, context=context,
                     target_weight=slot_weight,
-                    rationale_summary=f"RS Rotation buy {sym} (rank #{rank_by_sym[sym]}): score={cand['score']:.1f}, RS20={cand['rs20']:+.1f}%, highProx={cand['high_prox']:.2f}{why_tag}",
-                    indicators={"rs_score": cand["score"], "rank": rank_by_sym[sym], "rs20_pct": cand["rs20"], "high_prox": cand["high_prox"], "vol_surge": cand["vol_surge"], "stop_loss": round(stop_loss, 4), "why_catalyst": cand.get("why_headline")},
+                    rationale_summary=f"RS Rotation {act_verb} {sym} (rank #{rank_by_sym[sym]}): score={cand['score']:.1f}, RS20={cand['rs20']:+.1f}%, highProx={cand['high_prox']:.2f}{why_tag}",
+                    indicators={"rs_score": cand["score"], "rank": rank_by_sym[sym], "rs20_pct": cand["rs20"], "high_prox": cand["high_prox"], "vol_surge": cand["vol_surge"], "stop_loss": round(stop_loss, 4), "why_catalyst": cand.get("why_headline"), "is_topup": is_topup},
                     feeds_used=entry_feeds,
                     confidence=min(0.94, max(0.60, cand["score"] / 100.0)),
                 )
