@@ -58,11 +58,14 @@ class _Stub(BaseStrategy):
 class TestTwelveStrategyRegistryAndSchema:
     def test_registry_and_korean_schema_cover_all_12_strategies(self) -> None:
         strats = list_default_strategies()
-        assert len(strats) == 13
+        assert len(strats) == 16
         sids = {s.strategy_id for s in strats}
         expected = {
             "intraday_market_reactive",
             "ontap_quant_picks",
+            "quant_on_tap",
+            "quant_on_tap_why",
+            "quant_alpha",
             "swing_trend_following",
             "etf_dual_momentum",
             "target_rebalance",
@@ -275,9 +278,9 @@ class TestTwelveStrategyEvaluation:
     def test_twelve_strategy_evaluation_returns_extended_metrics_and_correlations(self) -> None:
         res = run_twelve_strategy_evaluation(n_days=20, warmup_days=35, seed=19)
         assert res["evaluation_kind"] == "synthetic_stress_test"
-        assert res["strategy_count"] == 13
-        assert len(res["individual_strategies"]) == 13
-        assert len(res["strategy_correlation_matrix"]) == 13
+        assert res["strategy_count"] == 16
+        assert len(res["individual_strategies"]) == 16
+        assert len(res["strategy_correlation_matrix"]) == 16
         for metric_key in ("return_pct", "cagr_pct", "mdd_pct", "sharpe", "sortino", "calmar", "profit_factor", "win_rate_pct"):
             assert metric_key in res["all_12_combined"]
         assert "delta_return_pct" in res["incremental_12_vs_5"]

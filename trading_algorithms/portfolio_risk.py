@@ -26,6 +26,9 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
     "RISK_ON_TREND": {
         "intraday_market_reactive": 1.0,
         "ontap_quant_picks": 1.0,
+        "quant_on_tap": 1.0,
+        "quant_on_tap_why": 1.0,
+        "quant_alpha": 1.0,
         "swing_trend_following": 1.0,
         "etf_dual_momentum": 1.0,
         "target_rebalance": 1.0,
@@ -41,6 +44,9 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
     "NEUTRAL_ROTATION": {
         "intraday_market_reactive": 0.6,
         "ontap_quant_picks": 0.7,
+        "quant_on_tap": 0.7,
+        "quant_on_tap_why": 0.7,
+        "quant_alpha": 0.7,
         "swing_trend_following": 0.5,
         "etf_dual_momentum": 0.8,
         "target_rebalance": 1.0,
@@ -56,6 +62,9 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
     "RISK_OFF_DEFENSIVE": {
         "intraday_market_reactive": 0.0,
         "ontap_quant_picks": 0.0,
+        "quant_on_tap": 0.0,
+        "quant_on_tap_why": 0.0,
+        "quant_alpha": 0.0,
         "swing_trend_following": 0.0,
         "etf_dual_momentum": 1.0,
         "target_rebalance": 0.5,
@@ -71,6 +80,9 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
     "CRISIS_HALT": {
         "intraday_market_reactive": 0.0,
         "ontap_quant_picks": 0.0,
+        "quant_on_tap": 0.0,
+        "quant_on_tap_why": 0.0,
+        "quant_alpha": 0.0,
         "swing_trend_following": 0.0,
         "etf_dual_momentum": 1.0,
         "target_rebalance": 0.0,

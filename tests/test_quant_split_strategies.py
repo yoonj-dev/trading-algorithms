@@ -1,0 +1,156 @@
+"""Unit tests verifying source isolation for quant_on_tap, quant_on_tap_why, and quant_alpha."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+from trading_algorithms.config_schema import STRATEGY_FIELD_SPECS
+from trading_algorithms.models import FeedStatus, MarketContext, OHLCVBar, PortfolioState
+from trading_algorithms.strategies import (
+    STRATEGY_REGISTRY,
+    OnTapQuantPicksStrategy,
+    QuantAlphaStrategy,
+    QuantOnTapStrategy,
+    QuantOnTapWhyStrategy,
+)
+
+
+def _bars(price: float = 100.0, n: int = 210) -> list[OHLCVBar]:
+    start = dt.date(2026, 1, 1)
+    out = []
+    for i in range(n):
+        d = (start + dt.timedelta(days=i)).isoformat()
+        p = price * (0.90 + 0.10 * (i / max(1, n - 1)))
+        out.append(OHLCVBar(date=d, open=p, high=p * 1.01, low=p * 0.99, close=p, volume=1_000_000))
+    return out
+
+
+def _portfolio() -> PortfolioState:
+    return PortfolioState(
+        as_of="2026-07-30",
+        cash_usd=10_000.0,
+        buying_power_usd=10_000.0,
+        holdings_value_usd=0.0,
+        total_equity_usd=10_000.0,
+        positions={},
+    )
+
+
+def _make_context(as_of: str = "2026-07-30T15:00:00+00:00") -> MarketContext:
+    return MarketContext(
+        fetched_at=as_of,
+        execution_mode="backtest",
+        vix=15.0,
+        statuses={
+            "stock_api_top_picks": FeedStatus("stock_api_top_picks", "healthy", "local", as_of=as_of, age_hours=0.5),
+            "why_stock": FeedStatus("why_stock", "healthy", "local", as_of=as_of, age_hours=0.5),
+            "alpha_on_tap": FeedStatus("alpha_on_tap", "healthy", "local", as_of=as_of, age_hours=1.0),
+        },
+        top_picks={
+            "short_term": [
+                {
+                    "ticker": "AAA",
+                    "score": 90.0,
+                    "passed_gate": True,
+                    "data_quality_score": 80.0,
+                    "price": 100.0,
+                    "entry_reference": 100.0,
+                    "stop_loss": 95.0,
+                    "target": 112.0,
+                    "risk_reward_ratio": 2.4,
+                    "rrr_meets_minimum": True,
+                }
+            ]
+        },
+        why_stock_by_ticker={
+            "AAA": {
+                "ticker": "AAA",
+                "status": "catalyst_found",
+                "catalyst_direction": "negative",
+                "confidence": "high",
+                "trigger_score": 250.0,
+                "is_fresh": True,
+                "age_hours": 0.5,
+                "headline": "Negative rumor",
+            },
+            "BBB": {
+                "ticker": "BBB",
+                "status": "catalyst_found",
+                "catalyst_direction": "positive",
+                "confidence": "high",
+                "trigger_score": 220.0,
+                "is_fresh": True,
+                "age_hours": 0.5,
+                "headline": "Guidance raised",
+            },
+        },
+        smart_money={
+            "AAA": {"ticker": "AAA", "holder_count": 3, "guru_held_by": ["G1"], "buyCount": 2, "sellCount": 0},
+            "CCC": {"ticker": "CCC", "holder_count": 4, "guru_held_by": ["G1", "G2"], "buyCount": 3, "sellCount": 0},
+            "DDD": {"ticker": "DDD", "holder_count": 2, "guru_held_by": [], "buyCount": 0, "sellCount": 2},
+        },
+        live_quotes={"AAA": 100.5, "BBB": 101.0, "CCC": 100.8, "DDD": 100.5},
+    )
+
+
+def test_registry_and_schema_defaults() -> None:
+    assert "ontap_quant_picks" in STRATEGY_REGISTRY
+    for sid in ("quant_on_tap", "quant_on_tap_why", "quant_alpha"):
+        assert sid in STRATEGY_REGISTRY
+        assert sid in STRATEGY_FIELD_SPECS
+        enabled_spec = next(s for s in STRATEGY_FIELD_SPECS[sid] if s.key == "enabled")
+        assert enabled_spec.default is False
+
+
+def test_quant_on_tap_ignores_why_and_alpha() -> None:
+    strat = QuantOnTapStrategy(
+        params={
+            "enabled": True,
+            "use_why_catalyst_bonus": True,
+            "avoid_why_negative_catalyst": True,
+            "use_smart_money_bonus": True,
+        }
+    )
+    market_data = {"SPY": _bars(500.0), "QQQ": _bars(450.0), "AAA": _bars(100.0), "BBB": _bars(100.0), "CCC": _bars(100.0)}
+    intents = strat.generate_signals("2026-07-30", market_data, _portfolio(), _make_context())
+    buys = [i for i in intents if i.side == "buy"]
+    # AAA still bought despite negative why-stock catalyst; BBB & CCC ignored
+    assert [b.symbol for b in buys] == ["AAA"]
+    assert "why_stock" not in buys[0].feeds_used
+    assert "alpha_on_tap" not in buys[0].feeds_used
+    assert buys[0].indicators["smart_money_hit"] is False
+    assert buys[0].indicators["why_catalyst"] is None
+
+
+def test_quant_on_tap_why_isolated_to_why_stock() -> None:
+    strat = QuantOnTapWhyStrategy(params={"enabled": True})
+    market_data = {"SPY": _bars(500.0), "QQQ": _bars(450.0), "AAA": _bars(100.0), "BBB": _bars(100.0), "CCC": _bars(100.0)}
+    intents = strat.generate_signals("2026-07-30", market_data, _portfolio(), _make_context())
+    buys = [i for i in intents if i.side == "buy"]
+    assert [b.symbol for b in buys] == ["BBB"]
+    assert "why_stock" in buys[0].feeds_used
+    assert "stock_api" not in buys[0].feeds_used
+    assert "alpha_on_tap" not in buys[0].feeds_used
+
+
+def test_quant_alpha_isolated_to_smart_money() -> None:
+    strat = QuantAlphaStrategy(params={"enabled": True})
+    market_data = {
+        "SPY": _bars(500.0),
+        "QQQ": _bars(450.0),
+        "AAA": _bars(100.0),
+        "BBB": _bars(100.0),
+        "CCC": _bars(100.0),
+        "DDD": _bars(100.0),
+    }
+    intents = strat.generate_signals("2026-07-30", market_data, _portfolio(), _make_context())
+    buys = [i for i in intents if i.side == "buy"]
+    bought = [b.symbol for b in buys]
+    assert "CCC" in bought
+    assert "AAA" in bought
+    assert "BBB" not in bought  # why_stock only
+    assert "DDD" not in bought  # net selling excluded
+    for b in buys:
+        assert "alpha_on_tap" in b.feeds_used
+        assert "stock_api" not in b.feeds_used
+        assert "why_stock" not in b.feeds_used

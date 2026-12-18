@@ -1,4 +1,4 @@
-"""Strategy registry and public exports for trading_algorithms (13 strategies)."""
+"""Strategy registry and public exports for trading_algorithms (16 strategies)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,9 @@ from trading_algorithms.strategies.intraday_market_reactive import (
 from trading_algorithms.strategies.leveraged_trend_sleeve import LeveragedTrendSleeveStrategy
 from trading_algorithms.strategies.ontap_quant_picks import OnTapQuantPicksStrategy
 from trading_algorithms.strategies.opening_range_breakout import OpeningRangeBreakoutStrategy
+from trading_algorithms.strategies.quant_alpha import QuantAlphaStrategy
+from trading_algorithms.strategies.quant_on_tap import QuantOnTapStrategy
+from trading_algorithms.strategies.quant_on_tap_why import QuantOnTapWhyStrategy
 from trading_algorithms.strategies.relative_strength_rotation import RelativeStrengthRotationStrategy
 from trading_algorithms.strategies.short_term_mean_reversion import ShortTermMeanReversionStrategy
 from trading_algorithms.strategies.swing_trend_following import SwingTrendFollowingStrategy
@@ -26,6 +29,10 @@ STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     # Core 5 strategies
     IntradayMarketReactiveStrategy.strategy_id: IntradayMarketReactiveStrategy,
     OnTapQuantPicksStrategy.strategy_id: OnTapQuantPicksStrategy,
+    # Standalone source-isolated On Tap strategies (eval / paper / shadow)
+    QuantOnTapStrategy.strategy_id: QuantOnTapStrategy,
+    QuantOnTapWhyStrategy.strategy_id: QuantOnTapWhyStrategy,
+    QuantAlphaStrategy.strategy_id: QuantAlphaStrategy,
     SwingTrendFollowingStrategy.strategy_id: SwingTrendFollowingStrategy,
     ETFDualMomentumStrategy.strategy_id: ETFDualMomentumStrategy,
     TargetRebalanceStrategy.strategy_id: TargetRebalanceStrategy,
@@ -66,6 +73,9 @@ __all__ = [
     "IntradayMarketReactiveStrategy",
     "IntradayMarketReactiveV2Baseline",
     "OnTapQuantPicksStrategy",
+    "QuantOnTapStrategy",
+    "QuantOnTapWhyStrategy",
+    "QuantAlphaStrategy",
     "SwingTrendFollowingStrategy",
     "ETFDualMomentumStrategy",
     "TargetRebalanceStrategy",
