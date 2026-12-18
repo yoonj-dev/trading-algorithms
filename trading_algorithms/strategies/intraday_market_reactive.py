@@ -494,7 +494,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         else:
             max_dl = float(params.get("max_daily_loss_pct", 2.5))
             max_fail = int(params.get("max_consecutive_failures", 3))
-            max_trades = int(params.get("max_daily_trades", 12))
+            max_trades = int(params.get("max_daily_trades", 40))
             eff_daily_pnl = acct.compute_daily_pnl_pct(current_equity_usd=total_equity)
             if (
                 acct.kill_switch_active

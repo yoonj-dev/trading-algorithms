@@ -454,9 +454,9 @@ POLICY_FIELD_SPECS: tuple[ConfigFieldSpec, ...] = (
         label_ko="일일 최대 손실 제한(%)", description_ko="전일 마감 자산 대비 당일 손실이 이 한도에 도달하면 신규 진입을 중단합니다.",
     ),
     ConfigFieldSpec(
-        "max_daily_trades", 12, "int", "count",
-        "Maximum daily trades per account.", "daily_limits", 1, 50,
-        label_ko="일일 최대 거래 횟수", description_ko="계좌 전체에서 하루에 실행할 수 있는 최대 주문 건수.",
+        "max_daily_trades", 40, "int", "count",
+        "Maximum daily BUY entries per account.", "daily_limits", 1, 100,
+        label_ko="일일 최대 신규 매수 횟수", description_ko="계좌 전체에서 하루에 실행할 수 있는 최대 신규 매수 건수(방어·청산 매도 제외).",
     ),
     # 11. Stock selection indicators & preserved 40/20/25/15 weights
     ConfigFieldSpec(

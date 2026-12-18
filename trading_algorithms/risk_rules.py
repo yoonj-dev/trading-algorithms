@@ -312,7 +312,7 @@ def evaluate_account_risk_guard(
     quote: LiveQuote | None = None,
     max_daily_loss_pct: float = 2.5,
     max_consecutive_failures: int = 3,
-    max_daily_trades: int = 12,
+    max_daily_trades: int = 40,
     is_manual: bool = False,
 ) -> list[str]:
     """Enforce account-wide risk limits while keeping risk-reducing sells unblocked."""

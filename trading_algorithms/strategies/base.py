@@ -433,7 +433,7 @@ class BaseStrategy(ABC):
             return False
         max_dl = abs(float(self.params.get("max_daily_loss_pct", 2.5)))
         max_fail = int(self.params.get("max_consecutive_failures", 3))
-        max_trades = int(self.params.get("max_daily_trades", 12))
+        max_trades = int(self.params.get("max_daily_trades", 40))
         daily_pnl = acct.compute_daily_pnl_pct(current_equity_usd=float(portfolio.total_equity_usd))
         if daily_pnl <= -max_dl:
             return False
