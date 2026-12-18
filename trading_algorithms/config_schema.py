@@ -878,12 +878,14 @@ def validate_multi_strategy_config(
     config_by_strategy: dict[str, dict[str, Any]],
     *,
     execution_mode: str = "live",
+    capital_pool_mode: str = "fixed_sleeve",
 ) -> ValidationResult:
     """Validate a multi-strategy portfolio configuration including cross-strategy allocation caps."""
     errors: list[str] = []
     resolved_all: dict[str, dict[str, Any]] = {}
     enabled_alloc_sum = 0.0
     quant_split_sum = 0.0
+    is_shared_pool = str(capital_pool_mode or "").strip().lower() == "shared_pool"
 
     for sid, raw_cfg in config_by_strategy.items():
         res = validate_strategy_config(raw_cfg, execution_mode=execution_mode, strategy_id=sid)
@@ -900,7 +902,7 @@ def validate_multi_strategy_config(
         errors.append(
             f"CROSS_STRATEGY:sum of enabled quant split strategies ({quant_split_sum:.4f}) exceeds {QUANT_SPLIT_TOTAL_CAP}"
         )
-    if enabled_alloc_sum > 1.0 + 1e-6:
+    if not is_shared_pool and enabled_alloc_sum > 1.0 + 1e-6:
         errors.append(
             f"CROSS_STRATEGY:sum of enabled capital_allocation_pct ({enabled_alloc_sum:.4f}) exceeds 1.0"
         )

@@ -1,4 +1,4 @@
-"""v3.1 Portfolio-Level Risk Budget, Concentration, Correlation & Multi-Strategy Coordinator."""
+"""v3.2 Portfolio-Level Risk Buckets, Shared Capital Pool, Concentration & Multi-Strategy Coordinator."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, Port
 from trading_algorithms.strategies.base import BaseStrategy, bars_up_to
 from trading_algorithms.universe import (
     ETF_UNDERLYING_GROUP_MAP,
+    SECTOR_ETFS,
     get_gics_sector,
     get_leverage_factor,
     get_sub_industry,
@@ -21,7 +22,75 @@ from trading_algorithms.universe import (
     is_leveraged_etf,
 )
 
-# Market regime suitability multipliers across all 12 strategies (0.0 = pause new entries, 1.0 = full)
+# Risk-Bucket Identifiers (3-Layer Architecture: Shared Pool + Risk-Bucket Caps + Signal-Score Priority)
+RISK_BUCKET_CORE_SHARED = "core_shared_pool"
+RISK_BUCKET_EXTERNAL_QUANT = "external_quant"
+RISK_BUCKET_LEVERAGED_INVERSE = "leveraged_inverse"
+
+EXTERNAL_QUANT_STRATEGY_IDS: frozenset[str] = frozenset(
+    {"quant_on_tap", "quant_on_tap_why", "quant_alpha", "ontap_quant_picks"}
+)
+LEVERAGED_INVERSE_STRATEGY_IDS: frozenset[str] = frozenset(
+    {"leveraged_trend_sleeve", "bear_market_tactical"}
+)
+EXTENDED_HOURS_STRATEGY_IDS: frozenset[str] = frozenset(
+    {"premarket_gap_catalyst", "afterhours_catalyst_drift"}
+)
+
+EXTERNAL_QUANT_SINGLE_CAPS: dict[str, float] = {
+    "quant_on_tap": 0.05,
+    "quant_on_tap_why": 0.05,
+    "quant_alpha": 0.05,
+    "ontap_quant_picks": 0.0,
+}
+
+DEFAULT_RISK_BUCKET_CAPS: dict[str, float] = {
+    RISK_BUCKET_LEVERAGED_INVERSE: 0.15,  # Unified leveraged + inverse ETF cap (<= 15%)
+    RISK_BUCKET_EXTERNAL_QUANT: 0.15,     # External quant satellite feeds combined cap (<= 15%, <= 5% each)
+    "extended_hours": 0.20,               # Thin-liquidity pre/after-hours tactical sub-cap (<= 20%)
+}
+
+# Virtual sizing base (% of total equity) passed to enabled core_shared_pool strategies during Pass 1
+# signal generation so each strategy sizes individual trades cleanly (~8%-12% of account equity)
+# without being starved by rigid per-strategy fixed-% walls.
+SHARED_POOL_SIZING_BASE_BY_STRATEGY: dict[str, float] = {
+    "relative_strength_rotation": 0.60,       # 5 leaders * 0.20 = 12% per leader
+    "intraday_market_reactive": 0.55,         # 0.55 * 0.18 = ~9.9% per trade
+    "swing_trend_following": 0.55,            # 0.55 * 0.18 = ~9.9% per trade
+    "volatility_contraction_breakout": 0.45,  # 0.45 * 0.25 = ~11.25% per trade
+    "earnings_surprise_momentum": 0.45,       # 0.45 * 0.25 = ~11.25% per trade
+    "opening_range_breakout": 0.36,           # 0.36 * 0.30 = ~10.8% per trade
+    "event_driven_momentum": 0.36,            # 0.36 * 0.30 = ~10.8% per trade
+    "short_term_mean_reversion": 0.34,        # 0.34 * 0.30 = ~10.2% per trade
+    "premarket_gap_catalyst": 0.16,           # 0.16 * 0.50 = 8.0% per trade
+    "afterhours_catalyst_drift": 0.16,        # 0.16 * 0.50 = 8.0% per trade
+    "etf_dual_momentum": 0.60,
+    "target_rebalance": 0.50,
+}
+
+
+def classify_risk_bucket(strategy_id: str | None, symbol: str | None = None) -> str:
+    """Classify a strategy or order/position into its governing portfolio risk bucket."""
+    sid = str(strategy_id or "").strip()
+    sym = str(symbol or "").strip().upper()
+    if sym and (is_leveraged_etf(sym) or is_inverse_etf(sym)):
+        return RISK_BUCKET_LEVERAGED_INVERSE
+    if sid in LEVERAGED_INVERSE_STRATEGY_IDS:
+        return RISK_BUCKET_LEVERAGED_INVERSE
+    if sid in EXTERNAL_QUANT_STRATEGY_IDS:
+        return RISK_BUCKET_EXTERNAL_QUANT
+    return RISK_BUCKET_CORE_SHARED
+
+
+def is_diversified_etf(symbol: str) -> bool:
+    """Return True for unleveraged broad-index, sector, bond, or commodity ETFs (exempt from single-company stock cap)."""
+    sym = str(symbol or "").strip().upper()
+    if not sym or is_leveraged_etf(sym) or is_inverse_etf(sym):
+        return False
+    return sym in ETF_UNDERLYING_GROUP_MAP or sym in SECTOR_ETFS
+
+
+# Market regime suitability multipliers across all 18 strategies (0.0 = pause new entries, 1.0 = full)
 REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
     "RISK_ON_TREND": {
         "intraday_market_reactive": 1.0,
@@ -159,6 +228,9 @@ class PortfolioRiskSnapshot:
     tech_overlap_effective_usd: float = 0.0
     tech_overlap_effective_pct: float = 0.0
     underlying_overlap_exposure_usd: dict[str, float] = field(default_factory=dict)
+    bucket_exposure_usd: dict[str, float] = field(default_factory=dict)
+    bucket_exposure_pct: dict[str, float] = field(default_factory=dict)
+    extended_hours_exposure_usd: float = 0.0
 
 
 def compute_portfolio_risk_snapshot(
@@ -166,8 +238,8 @@ def compute_portfolio_risk_snapshot(
     *,
     default_stop_pct: float = 3.5,
 ) -> PortfolioRiskSnapshot:
-    """Compute account-wide open stop-loss risk, leverage-adjusted sector/sub-industry/strategy exposures,
-    and look-through underlying tech overlap between leveraged ETFs and ordinary tech equities.
+    """Compute account-wide open stop-loss risk, risk-bucket usages, leverage-adjusted sector/sub-industry/strategy
+    exposures, and look-through underlying tech overlap between leveraged ETFs and ordinary tech equities.
 
     Includes both held positions and open/partial pending buy orders.
     """
@@ -176,12 +248,18 @@ def compute_portfolio_risk_snapshot(
     effective = 0.0
     open_risk = 0.0
     lev_usd = 0.0
+    ext_hours_usd = 0.0
     tech_overlap_usd = 0.0
     sector_map: dict[str, float] = {}
     sub_map: dict[str, float] = {}
     strat_exp: dict[str, float] = {}
     strat_risk: dict[str, float] = {}
     underlying_map: dict[str, float] = {}
+    bucket_map: dict[str, float] = {
+        RISK_BUCKET_CORE_SHARED: 0.0,
+        RISK_BUCKET_EXTERNAL_QUANT: 0.0,
+        RISK_BUCKET_LEVERAGED_INVERSE: 0.0,
+    }
 
     for sym, pos in portfolio.positions.items():
         if float(pos.qty) <= 0:
@@ -191,7 +269,12 @@ def compute_portfolio_risk_snapshot(
         eff_mv = mv * lev
         gross += mv
         effective += eff_mv
-        if is_leveraged_etf(sym):
+        owner = str(pos.owner_strategy_id or "unassigned").strip() or "unassigned"
+        bkt = classify_risk_bucket(owner, sym)
+        bucket_map[bkt] = bucket_map.get(bkt, 0.0) + mv
+        if owner in EXTENDED_HOURS_STRATEGY_IDS:
+            ext_hours_usd += mv
+        if is_leveraged_etf(sym) or is_inverse_etf(sym):
             lev_usd += mv
         tech_w = get_tech_overlap_weight(sym)
         if tech_w > 0.0:
@@ -218,7 +301,6 @@ def compute_portfolio_risk_snapshot(
             pos_risk = 0.0
         open_risk += pos_risk
 
-        owner = str(pos.owner_strategy_id or "unassigned").strip() or "unassigned"
         strat_exp[owner] = strat_exp.get(owner, 0.0) + mv
         strat_risk[owner] = strat_risk.get(owner, 0.0) + pos_risk
 
@@ -234,7 +316,12 @@ def compute_portfolio_risk_snapshot(
         eff_val = rem_val * lev
         gross += rem_val
         effective += eff_val
-        if is_leveraged_etf(sym):
+        owner = str(order.owner_strategy_id or "unassigned").strip() or "unassigned"
+        bkt = classify_risk_bucket(owner, sym)
+        bucket_map[bkt] = bucket_map.get(bkt, 0.0) + rem_val
+        if owner in EXTENDED_HOURS_STRATEGY_IDS:
+            ext_hours_usd += rem_val
+        if is_leveraged_etf(sym) or is_inverse_etf(sym):
             lev_usd += rem_val
         tech_w = get_tech_overlap_weight(sym)
         if tech_w > 0.0:
@@ -257,13 +344,16 @@ def compute_portfolio_risk_snapshot(
             ord_risk = rem_val * (eff_def_stop / 100.0) * lev
         open_risk += ord_risk
 
-        owner = str(order.owner_strategy_id or "unassigned").strip() or "unassigned"
         strat_exp[owner] = strat_exp.get(owner, 0.0) + rem_val
         strat_risk[owner] = strat_risk.get(owner, 0.0) + ord_risk
 
     open_risk_pct = (open_risk / equity) * 100.0 if equity > 0 else 0.0
     lev_pct = (lev_usd / equity) * 100.0 if equity > 0 else 0.0
     tech_overlap_pct = (tech_overlap_usd / equity) * 100.0 if equity > 0 else 0.0
+    bucket_pct = {
+        k: round((v / equity) * 100.0, 4) if equity > 0 else 0.0
+        for k, v in bucket_map.items()
+    }
     return PortfolioRiskSnapshot(
         total_equity_usd=equity,
         gross_exposure_usd=round(gross, 4),
@@ -279,6 +369,9 @@ def compute_portfolio_risk_snapshot(
         tech_overlap_effective_usd=round(tech_overlap_usd, 4),
         tech_overlap_effective_pct=round(tech_overlap_pct, 4),
         underlying_overlap_exposure_usd={k: round(v, 4) for k, v in underlying_map.items()},
+        bucket_exposure_usd={k: round(v, 4) for k, v in bucket_map.items()},
+        bucket_exposure_pct=bucket_pct,
+        extended_hours_exposure_usd=round(ext_hours_usd, 4),
     )
 
 
@@ -295,24 +388,92 @@ class StrategySlot:
     regime_pre_applied: bool = False  # True if auto-allocation already factored regime suitability
 
 
+def compute_signal_priority_score(
+    slot: StrategySlot,
+    intent: OrderIntent,
+    suitability: float = 1.0,
+) -> float:
+    """Compute unified [0..1] cross-strategy signal quality score for dynamic shared-pool capital ranking.
+
+    Blends:
+      - 40% signal confidence (`intent.confidence`)
+      - 25% expected reward-to-risk & domain conviction (`live_rrr`/`rrr`, `rs_score`/`quant_score`/`trigger_score`;
+            passive drift rebalance receives a lower baseline so active alpha signals take priority)
+      - 20% market regime suitability (`suitability`)
+      - 15% strategy historical quality / priority tier (`performance_score`, `expected_sharpe`, `slot.priority`)
+    """
+    sid = str(intent.strategy_id or "").strip()
+    conf_v = max(0.0, min(1.0, float(intent.confidence or 0.0)))
+    ind = intent.indicators if isinstance(intent.indicators, dict) else {}
+
+    raw_rrr = ind.get("live_rrr")
+    if raw_rrr is None:
+        raw_rrr = ind.get("rrr")
+    if raw_rrr is None:
+        raw_rrr = ind.get("risk_reward_ratio")
+    if raw_rrr is not None:
+        try:
+            rrr_norm = max(0.0, min(1.0, float(raw_rrr) / 3.0))
+        except (TypeError, ValueError):
+            rrr_norm = 0.50
+    else:
+        rrr_norm = 0.25 if sid == "target_rebalance" else 0.55
+
+    alpha_hint: float | None = None
+    for key, denom in (("quant_score", 100.0), ("trigger_score", 100.0), ("score", 100.0), ("rs_score", 25.0)):
+        val = ind.get(key)
+        if val is not None:
+            try:
+                alpha_hint = max(0.0, min(1.0, float(val) / denom))
+                break
+            except (TypeError, ValueError):
+                pass
+    if sid == "target_rebalance":
+        conviction_v = 0.25
+    elif alpha_hint is not None:
+        conviction_v = 0.60 * rrr_norm + 0.40 * alpha_hint
+    else:
+        conviction_v = rrr_norm
+
+    suit_v = max(0.0, min(1.0, float(suitability)))
+
+    prio_norm = max(0.0, min(1.0, (100.0 - float(slot.priority)) / 100.0))
+    if slot.performance_score is not None:
+        perf_v = 0.70 * max(0.0, min(1.0, float(slot.performance_score))) + 0.30 * prio_norm
+    elif slot.expected_sharpe is not None:
+        sh_norm = max(0.0, min(1.0, (float(slot.expected_sharpe) + 0.5) / 3.0))
+        perf_v = 0.70 * sh_norm + 0.30 * prio_norm
+    else:
+        perf_v = 0.50 * (0.30 if sid == "target_rebalance" else 0.65) + 0.50 * prio_norm
+
+    score = 0.40 * conf_v + 0.25 * conviction_v + 0.20 * suit_v + 0.15 * perf_v
+    return round(max(0.0, min(1.0, score)), 6)
+
+
 @dataclass(slots=True)
 class CoordinationReport:
     accepted_sells: list[OrderIntent] = field(default_factory=list)
     accepted_buys: list[OrderIntent] = field(default_factory=list)
     rejected_intents: list[dict[str, Any]] = field(default_factory=list)
     conflicts_resolved: list[dict[str, Any]] = field(default_factory=list)
+    resized_intents: list[dict[str, Any]] = field(default_factory=list)
+    capital_pool_mode: str = "fixed_sleeve"
+    risk_bucket_caps_pct: dict[str, float] = field(default_factory=dict)
+    risk_bucket_used_usd: dict[str, float] = field(default_factory=dict)
 
 
 class PortfolioCoordinator:
     """Coordinates multiple strategies sharing one account's buying power and open risk budget.
 
-    Guarantees:
-      - Independent strategy activation (`enabled=False` blocks new BUYs while preserving risk-reducing SELLs).
-      - Per-strategy capital allocation (`capital_allocation_pct`) and optional per-strategy risk budget (`risk_budget_pct`).
-      - Deterministic same-symbol conflict resolution: risk-reducing SELLs take precedence over BUYs;
-        no two strategies can emit duplicate BUYs on the same symbol or overwrite another strategy's holding.
-      - Account-wide open stop-loss risk cap, gross exposure cap, leverage-adjusted sector/sub-industry caps,
-        optional correlation concentration cap, and leveraged ETF 15% cap.
+    Supports two capital allocation architectures:
+      1. `capital_pool_mode="fixed_sleeve"` (legacy default for isolated unit tests):
+         Enforces rigid per-strategy `capital_allocation_pct` walls (`STRATEGY_CAPITAL_CAP`).
+      2. `capital_pool_mode="shared_pool"` (production 3-layer architecture):
+         Eliminates rigid per-strategy `%` silos on `core_shared_pool` strategies so idle sleeves never trap
+         cash; ranks competing signals across all enabled strategies by unified `signal_score`; enforces
+         hard portfolio **Risk-Bucket Caps** (`leveraged_inverse <= 15%`, `external_quant <= 15%` & `<= 5%` each,
+         `single_position <= 12%`, `sector <= 35%`, `extended_hours <= 20%`); and auto-resizes partial-fit
+         orders (`resize_to_caps=True`) instead of dropping whole trades.
     """
 
     def __init__(
@@ -332,8 +493,13 @@ class PortfolioCoordinator:
         max_single_position_pct: float | None = None,
         max_tech_overlap_effective_pct: float | None = None,
         allow_cash_parking_etfs: bool = False,
-        allocation_scoring_mode: str = "priority",
+        allocation_scoring_mode: str | None = None,
         prevent_same_underlying_group_buys: bool = True,
+        capital_pool_mode: str = "fixed_sleeve",
+        risk_bucket_caps_pct: dict[str, float] | None = None,
+        resize_to_caps: bool | None = None,
+        min_order_usd: float = 25.0,
+        exempt_etfs_from_single_position_cap: bool = True,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
@@ -355,8 +521,51 @@ class PortfolioCoordinator:
             float(max_tech_overlap_effective_pct) if max_tech_overlap_effective_pct is not None else None
         )
         self.allow_cash_parking_etfs = bool(allow_cash_parking_etfs)
-        self.allocation_scoring_mode = str(allocation_scoring_mode or "priority").strip().lower()
+        self.capital_pool_mode = (
+            "shared_pool" if str(capital_pool_mode or "").strip().lower() == "shared_pool" else "fixed_sleeve"
+        )
+        if allocation_scoring_mode is None:
+            self.allocation_scoring_mode = "signal_score" if self.capital_pool_mode == "shared_pool" else "priority"
+        else:
+            self.allocation_scoring_mode = str(allocation_scoring_mode).strip().lower()
         self.prevent_same_underlying_group_buys = bool(prevent_same_underlying_group_buys)
+        merged_buckets = dict(DEFAULT_RISK_BUCKET_CAPS)
+        merged_buckets[RISK_BUCKET_LEVERAGED_INVERSE] = self.max_leveraged_exposure_pct
+        if isinstance(risk_bucket_caps_pct, dict):
+            for bk, bv in risk_bucket_caps_pct.items():
+                if bv is not None:
+                    merged_buckets[str(bk)] = max(0.0, min(1.0, float(bv)))
+        merged_buckets[RISK_BUCKET_LEVERAGED_INVERSE] = min(
+            merged_buckets.get(RISK_BUCKET_LEVERAGED_INVERSE, self.max_leveraged_exposure_pct),
+            self.max_leveraged_exposure_pct,
+        )
+        self.risk_bucket_caps_pct = merged_buckets
+        self.resize_to_caps = (self.capital_pool_mode == "shared_pool") if resize_to_caps is None else bool(resize_to_caps)
+        self.min_order_usd = max(0.0, float(min_order_usd))
+        self.exempt_etfs_from_single_position_cap = bool(exempt_etfs_from_single_position_cap)
+
+    def _pass1_virtual_allocation_pct(self, slot: StrategySlot) -> float:
+        """Determine the sizing equity base (`capital_allocation_pct`) shown to a strategy during signal generation."""
+        sid = str(slot.strategy.strategy_id)
+        configured = max(0.0, min(1.0, float(slot.capital_allocation_pct)))
+        if self.capital_pool_mode != "shared_pool":
+            return configured
+        if not slot.enabled:
+            return configured
+        bkt = classify_risk_bucket(sid)
+        if bkt == RISK_BUCKET_EXTERNAL_QUANT:
+            single_cap = EXTERNAL_QUANT_SINGLE_CAPS.get(sid, 0.05)
+            eff = configured if configured > 0 else single_cap
+            return min(single_cap, eff)
+        if bkt == RISK_BUCKET_LEVERAGED_INVERSE:
+            lev_cap = self.risk_bucket_caps_pct.get(RISK_BUCKET_LEVERAGED_INVERSE, self.max_leveraged_exposure_pct)
+            eff = configured if configured > 0 else lev_cap
+            return min(lev_cap, eff)
+        # Core Shared Pool: never starve an enabled core/tactical strategy behind a 0% or tiny fixed sleeve
+        if sid == "target_rebalance":
+            return configured if configured > 0 else min(self.max_gross_exposure_pct, 0.50)
+        base = SHARED_POOL_SIZING_BASE_BY_STRATEGY.get(sid, 0.45)
+        return min(self.max_gross_exposure_pct, max(configured, base))
 
     def coordinate_with_report(
         self,
@@ -376,11 +585,8 @@ class PortfolioCoordinator:
         sec_used = dict(snap.sector_exposure_usd)
         sub_used = dict(snap.sub_industry_exposure_usd)
         if self.exempt_leveraged_from_sector_caps:
-            # Subtract leveraged ETF notional from sector/sub-industry buckets so the
-            # dedicated 10-15% leveraged sleeve (strictly capped by rem_lev_usd) does not
-            # starve core unleveraged tech/sector holdings.
             for s, pos in portfolio.positions.items():
-                if float(pos.qty) > 0 and is_leveraged_etf(s):
+                if float(pos.qty) > 0 and (is_leveraged_etf(s) or is_inverse_etf(s)):
                     eff_mv = max(0.0, float(pos.market_value_usd)) * get_leverage_factor(s)
                     sc = get_gics_sector(s)
                     if sc and sc in sec_used:
@@ -389,7 +595,12 @@ class PortfolioCoordinator:
                     if sb and sb in sub_used:
                         sub_used[sb] = max(0.0, sub_used[sb] - eff_mv)
             for po in portfolio.pending_orders or ():
-                if po.side.strip().lower() == "buy" and po.status in ("open", "partial") and po.remaining_notional_usd > 0 and is_leveraged_etf(po.symbol):
+                if (
+                    po.side.strip().lower() == "buy"
+                    and po.status in ("open", "partial")
+                    and po.remaining_notional_usd > 0
+                    and (is_leveraged_etf(po.symbol) or is_inverse_etf(po.symbol))
+                ):
                     eff_mv = po.remaining_notional_usd * get_leverage_factor(po.symbol)
                     sc = get_gics_sector(po.symbol)
                     if sc and sc in sec_used:
@@ -397,10 +608,16 @@ class PortfolioCoordinator:
                     sb = get_sub_industry(po.symbol)
                     if sb and sb in sub_used:
                         sub_used[sb] = max(0.0, sub_used[sb] - eff_mv)
+
         strat_exp_used = dict(snap.strategy_exposure_usd)
         strat_risk_used = dict(snap.strategy_open_risk_usd)
+        bucket_used: dict[str, float] = {
+            RISK_BUCKET_CORE_SHARED: float(snap.bucket_exposure_usd.get(RISK_BUCKET_CORE_SHARED, 0.0)),
+            RISK_BUCKET_EXTERNAL_QUANT: float(snap.bucket_exposure_usd.get(RISK_BUCKET_EXTERNAL_QUANT, 0.0)),
+            RISK_BUCKET_LEVERAGED_INVERSE: float(snap.bucket_exposure_usd.get(RISK_BUCKET_LEVERAGED_INVERSE, 0.0)),
+        }
+        ext_hours_used = float(snap.extended_hours_exposure_usd)
 
-        # Track active leverage-adjusted exposure per symbol for correlation concentration checks
         sym_eff_exposure: dict[str, float] = {}
         for s, pos in portfolio.positions.items():
             if float(pos.qty) > 0:
@@ -411,15 +628,18 @@ class PortfolioCoordinator:
                 su = po.symbol.strip().upper()
                 sym_eff_exposure[su] = sym_eff_exposure.get(su, 0.0) + po.remaining_notional_usd * get_leverage_factor(su)
 
-        # Pass 1: collect all intents per slot (temporarily applying slot.capital_allocation_pct)
+        # Pass 1: collect all intents per slot
         raw_sells: list[tuple[StrategySlot, OrderIntent]] = []
         raw_buys: list[tuple[StrategySlot, OrderIntent]] = []
-        report = CoordinationReport()
+        report = CoordinationReport(
+            capital_pool_mode=self.capital_pool_mode,
+            risk_bucket_caps_pct=dict(self.risk_bucket_caps_pct),
+        )
 
         for slot in self.slots:
             prev_had_alloc = "capital_allocation_pct" in slot.strategy.params
             prev_alloc = slot.strategy.params.get("capital_allocation_pct")
-            slot.strategy.params["capital_allocation_pct"] = max(0.0, min(1.0, float(slot.capital_allocation_pct)))
+            slot.strategy.params["capital_allocation_pct"] = self._pass1_virtual_allocation_pct(slot)
             try:
                 raw_intents = slot.strategy.generate_signals(as_of, market_data, portfolio, context=context)
             finally:
@@ -434,7 +654,7 @@ class PortfolioCoordinator:
                 else:
                     raw_buys.append((slot, intent))
 
-        # Pass 2: accept risk-reducing SELLs first (re-validate ownership, open pending sells & dedup)
+        # Pass 2: accept risk-reducing SELLs first
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
         is_live_or_paper = exec_mode in ("live", "paper")
         pending_sell_syms = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
@@ -477,7 +697,6 @@ class PortfolioCoordinator:
             sold_symbols.add(sym)
             report.accepted_sells.append(intent)
 
-        # P0: Track bull vs bear directional ETFs across BOTH holdings AND open/partial pending buy orders
         has_bull_lev = any(
             float(p.qty) > 0 and is_bull_leveraged_etf(s) for s, p in portfolio.positions.items()
         ) or any(is_bull_leveraged_etf(s) for s in pending_buy_syms)
@@ -486,7 +705,6 @@ class PortfolioCoordinator:
         ) or any(is_inverse_etf(s) for s in pending_buy_syms)
         active_regime_name = str((context.market_regime or {}).get("regime") or "").strip().upper() if context else ""
 
-        # P0: Live/Paper final-stage entry safety gate (exits in Pass 2 already passed!)
         live_entry_block_reason: str | None = None
         if is_live_or_paper:
             if portfolio.account_risk is None:
@@ -515,34 +733,34 @@ class PortfolioCoordinator:
                 return max(0.0, min(1.5, float(custom_map[active_regime_name])))
             return float(REGIME_STRATEGY_SUITABILITY[active_regime_name].get(strategy_id, 1.0))
 
-        # Optionally rank competing BUYs by risk-adjusted composite score instead of fixed priority alone
+        # Rank competing BUYs by unified signal score (or legacy fixed priority when requested)
         ordered_buys = list(raw_buys)
-        if self.allocation_scoring_mode in ("risk_adjusted", "signal_quality_weighted"):
-            def _buy_rank_key(item: tuple[StrategySlot, OrderIntent]) -> tuple[float, int, str, str]:
-                sl_o, it_o = item
-                suit_v = _resolve_suitability(sl_o, it_o.strategy_id)
-                conf_v = max(0.0, min(1.0, float(it_o.confidence)))
-                if sl_o.performance_score is not None:
-                    perf_v = max(0.0, min(1.0, float(sl_o.performance_score)))
-                elif sl_o.expected_sharpe is not None:
-                    perf_v = max(0.0, min(1.0, (float(sl_o.expected_sharpe) + 0.5) / 3.0))
-                else:
-                    perf_v = 0.5
-                raw_rrr = it_o.indicators.get("live_rrr") or it_o.indicators.get("rrr")
-                rrr_v = max(0.0, min(1.0, float(raw_rrr) / 3.0)) if raw_rrr is not None else 0.5
-                score = 0.40 * conf_v + 0.25 * min(1.0, suit_v) + 0.20 * perf_v + 0.15 * rrr_v
-                return (-round(score, 6), sl_o.priority, it_o.strategy_id, it_o.symbol.strip().upper())
+        for sl_o, it_o in ordered_buys:
+            suit_v = _resolve_suitability(sl_o, it_o.strategy_id)
+            sig_score = compute_signal_priority_score(sl_o, it_o, suitability=suit_v)
+            it_o.indicators["coord_signal_score"] = round(sig_score, 4)
+            it_o.indicators["risk_bucket"] = classify_risk_bucket(it_o.strategy_id, it_o.symbol)
 
-            ordered_buys.sort(key=_buy_rank_key)
+        if self.allocation_scoring_mode in ("signal_score", "risk_adjusted", "signal_quality_weighted"):
+            ordered_buys.sort(
+                key=lambda item: (
+                    -float(item[1].indicators.get("coord_signal_score", 0.0)),
+                    item[0].priority,
+                    item[1].strategy_id,
+                    item[1].symbol.strip().upper(),
+                )
+            )
 
         tech_overlap_used = float(snap.tech_overlap_effective_usd)
         bought_underlying_groups: set[str] = set()
-
-        # Pass 3: evaluate BUYs with conflict, ownership, pending-order, regime sizing & account-wide caps
         bought_symbols: set[str] = set()
+
+        # Pass 3: evaluate BUYs against conflict, ownership, Risk-Bucket Caps & concentration caps
         for slot, intent in ordered_buys:
             sid = intent.strategy_id
             sym = intent.symbol.strip().upper()
+            bkt = classify_risk_bucket(sid, sym)
+
             if not slot.enabled:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_DISABLED"})
                 continue
@@ -551,12 +769,10 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": live_entry_block_reason})
                 continue
 
-            # Re-validate open/unfilled pending orders at final signal stage
             if sym in pending_buy_syms or sym in pending_sell_syms:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "PENDING_ORDER_EXISTS"})
                 continue
 
-            # Cash parking guard: block autonomous SGOV/BIL/SHV parking when parking is disabled
             if is_cash_parking_etf(sym):
                 is_invest_sel = bool(intent.indicators.get("is_investment_selection", False))
                 strat_park = bool(slot.strategy.params.get("park_in_safe_asset", False))
@@ -570,7 +786,6 @@ class PortfolioCoordinator:
                     report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": f"REGIME_UNSUITABLE:{active_regime_name}"})
                     continue
 
-            # Opposing bull leveraged vs bear inverse conflict guard (includes holdings + pending buys)
             if (is_bull_leveraged_etf(sym) and has_bear_inv) or (is_inverse_etf(sym) and has_bull_lev):
                 report.conflicts_resolved.append(
                     {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": "OPPOSING_BULL_BEAR_ETF_CONFLICT"}
@@ -592,7 +807,6 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_CROSS_STRATEGY_BUY"})
                 continue
 
-            # Guard against duplicate ETF buys tracking the exact same underlying index in one cycle
             u_grp = get_underlying_group(sym)
             if (
                 self.prevent_same_underlying_group_buys
@@ -606,7 +820,6 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_UNDERLYING_GROUP"})
                 continue
 
-            # Prevent buying a symbol already owned by a different strategy (position or pending buy)
             existing_pos = portfolio.positions.get(sym)
             if (
                 existing_pos is not None
@@ -628,7 +841,7 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OWNED_BY_OTHER_STRATEGY"})
                 continue
 
-            # Apply market-regime suitability multiplier to order sizing WITHOUT double-counting
+            # Regime suitability sizing adjustment without double-counting
             eff_suit_for_cap = 1.0 if slot.regime_pre_applied else suit
             if (
                 self.apply_regime_suitability
@@ -655,65 +868,104 @@ class PortfolioCoordinator:
                         intent.target_weight = round(float(intent.target_weight) * coord_scale, 6)
 
             px = float(intent.limit_price or 0.0)
-            notional = float(intent.qty) * px
-            if notional <= 0 or notional > rem_bp or notional > rem_gross_usd:
+            orig_qty = float(intent.qty)
+            notional = orig_qty * px
+            if px <= 0 or orig_qty <= 0:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "BP_OR_GROSS_CAP"})
                 continue
 
-            # Common portfolio-level single-stock concentration cap across all 13 strategies
-            if self.max_single_position_pct is not None and equity > 0:
-                existing_mv = max(0.0, float(existing_pos.market_value_usd)) if (existing_pos and float(existing_pos.qty) > 0) else 0.0
-                if (existing_mv + notional) > equity * self.max_single_position_pct + 1e-6:
-                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SINGLE_POSITION_CAP"})
-                    continue
-
-            # Per-strategy capital allocation cap (scaled by regime suitability when not pre-applied)
-            slot_cap_usd = equity * max(0.0, min(1.0, float(slot.capital_allocation_pct))) * min(1.0, eff_suit_for_cap)
-            if equity > 0 and (strat_exp_used.get(sid, 0.0) + notional) > slot_cap_usd + 1e-6:
-                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_CAPITAL_CAP"})
-                continue
-
             lev = get_leverage_factor(sym)
-            is_lev = is_leveraged_etf(sym)
-            eff_notional = notional * lev
-            if is_lev and notional > rem_lev_usd + 1e-6:
-                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "LEVERAGED_ETF_CAP"})
-                continue
-
-            # Optional look-through tech overlap cap (leveraged ETFs + ordinary tech equities)
-            tech_add = eff_notional * get_tech_overlap_weight(sym)
-            if (
-                self.max_tech_overlap_effective_pct is not None
-                and equity > 0
-                and tech_add > 0.0
-                and (tech_overlap_used + tech_add) > equity * self.max_tech_overlap_effective_pct + 1e-6
-            ):
-                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "TECH_OVERLAP_EXPOSURE_CAP"})
-                continue
-
+            is_lev = is_leveraged_etf(sym) or is_inverse_etf(sym)
             sec = get_gics_sector(sym)
-            if (
-                not (is_lev and self.exempt_leveraged_from_sector_caps)
-                and sec
-                and equity > 0
-                and (sec_used.get(sec, 0.0) + eff_notional) > equity * self.max_sector_exposure_pct + 1e-6
-            ):
-                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SECTOR_CONCENTRATION_CAP"})
-                continue
-
             sub = get_sub_industry(sym)
-            if (
-                not (is_lev and self.exempt_leveraged_from_sector_caps)
-                and sub
-                and equity > 0
-                and (sub_used.get(sub, 0.0) + eff_notional) > equity * self.max_sub_industry_exposure_pct + 1e-6
-            ):
-                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SUB_INDUSTRY_CONCENTRATION_CAP"})
-                continue
 
-            # Pairwise return correlation concentration cap
+            # Collect all applicable USD notional caps in canonical evaluation order
+            cap_checks: list[tuple[float, str]] = [
+                (min(rem_bp, rem_gross_usd), "BP_OR_GROSS_CAP"),
+            ]
+
+            # 1) Single-position cap (applies to single-company equities; diversified & leveraged/inverse ETFs use ETF/bucket caps)
+            if (
+                self.max_single_position_pct is not None
+                and equity > 0
+                and not (
+                    self.exempt_etfs_from_single_position_cap
+                    and (is_diversified_etf(sym) or is_leveraged_etf(sym) or is_inverse_etf(sym))
+                )
+            ):
+                existing_mv = (
+                    max(0.0, float(existing_pos.market_value_usd))
+                    if (existing_pos and float(existing_pos.qty) > 0)
+                    else 0.0
+                )
+                cap_checks.append(
+                    (max(0.0, equity * self.max_single_position_pct - existing_mv), "SINGLE_POSITION_CAP")
+                )
+
+            # 2) Per-strategy vs Shared-Pool + Risk-Bucket caps
+            if self.capital_pool_mode == "fixed_sleeve":
+                if equity > 0:
+                    slot_cap_usd = equity * max(0.0, min(1.0, float(slot.capital_allocation_pct))) * min(1.0, eff_suit_for_cap)
+                    cap_checks.append(
+                        (max(0.0, slot_cap_usd - strat_exp_used.get(sid, 0.0)), "STRATEGY_CAPITAL_CAP")
+                    )
+            else:
+                # Shared Pool + Risk-Bucket Caps
+                if equity > 0:
+                    if bkt == RISK_BUCKET_EXTERNAL_QUANT:
+                        bkt_cap_pct = self.risk_bucket_caps_pct.get(RISK_BUCKET_EXTERNAL_QUANT, 0.15)
+                        bkt_room = max(0.0, equity * bkt_cap_pct - bucket_used.get(RISK_BUCKET_EXTERNAL_QUANT, 0.0))
+                        cap_checks.append((bkt_room, f"RISK_BUCKET_CAP:{RISK_BUCKET_EXTERNAL_QUANT}"))
+
+                        single_q_cap = EXTERNAL_QUANT_SINGLE_CAPS.get(sid, 0.05)
+                        if float(slot.capital_allocation_pct) > 0:
+                            single_q_cap = min(single_q_cap, float(slot.capital_allocation_pct))
+                        q_slot_room = max(
+                            0.0,
+                            equity * single_q_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),
+                        )
+                        cap_checks.append((q_slot_room, "STRATEGY_CAPITAL_CAP"))
+                    elif bkt == RISK_BUCKET_LEVERAGED_INVERSE:
+                        bkt_cap_pct = self.risk_bucket_caps_pct.get(
+                            RISK_BUCKET_LEVERAGED_INVERSE,
+                            self.max_leveraged_exposure_pct,
+                        )
+                        bkt_room = max(0.0, equity * bkt_cap_pct - bucket_used.get(RISK_BUCKET_LEVERAGED_INVERSE, 0.0))
+                        cap_checks.append((bkt_room, "LEVERAGED_ETF_CAP"))
+                        if float(slot.capital_allocation_pct) > 0:
+                            lev_slot_cap = min(bkt_cap_pct, float(slot.capital_allocation_pct))
+                            lev_slot_room = max(
+                                0.0,
+                                equity * lev_slot_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),
+                            )
+                            cap_checks.append((lev_slot_room, "STRATEGY_CAPITAL_CAP"))
+                    elif sid in EXTENDED_HOURS_STRATEGY_IDS:
+                        ext_cap_pct = self.risk_bucket_caps_pct.get("extended_hours", 0.20)
+                        ext_room = max(0.0, equity * ext_cap_pct - ext_hours_used)
+                        cap_checks.append((ext_room, "RISK_BUCKET_CAP:extended_hours"))
+
+            # 3) Unified Leveraged ETF cap
+            if is_leveraged_etf(sym) or is_inverse_etf(sym):
+                cap_checks.append((rem_lev_usd, "LEVERAGED_ETF_CAP"))
+
+            # 4) Optional look-through tech overlap cap
+            tech_w = get_tech_overlap_weight(sym)
+            if self.max_tech_overlap_effective_pct is not None and equity > 0 and tech_w > 0.0:
+                tech_room_eff = max(0.0, equity * self.max_tech_overlap_effective_pct - tech_overlap_used)
+                cap_checks.append((tech_room_eff / (lev * tech_w), "TECH_OVERLAP_EXPOSURE_CAP"))
+
+            # 5) GICS sector & sub-industry concentration caps
+            if not (is_lev and self.exempt_leveraged_from_sector_caps) and sec and equity > 0:
+                sec_room_eff = max(0.0, equity * self.max_sector_exposure_pct - sec_used.get(sec, 0.0))
+                cap_checks.append((sec_room_eff / lev, "SECTOR_CONCENTRATION_CAP"))
+
+            if not (is_lev and self.exempt_leveraged_from_sector_caps) and sub and equity > 0:
+                sub_room_eff = max(0.0, equity * self.max_sub_industry_exposure_pct - sub_used.get(sub, 0.0))
+                cap_checks.append((sub_room_eff / lev, "SUB_INDUSTRY_CONCENTRATION_CAP"))
+
+            # 6) Pairwise return correlation concentration cap
             if self.max_correlated_exposure_pct is not None and equity > 0 and sym in market_data:
-                corr_cluster_usd = eff_notional
+                corr_existing_eff = 0.0
                 for other_sym, other_eff_usd in sym_eff_exposure.items():
                     if other_sym == sym or other_eff_usd <= 0:
                         continue
@@ -724,27 +976,56 @@ class PortfolioCoordinator:
                         lookback=self.correlation_lookback_days,
                     )
                     if corr is not None and corr >= self.correlation_threshold:
-                        corr_cluster_usd += other_eff_usd
-                if corr_cluster_usd > equity * self.max_correlated_exposure_pct + 1e-6:
-                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "CORRELATION_CONCENTRATION_CAP"})
-                    continue
+                        corr_existing_eff += other_eff_usd
+                corr_room_eff = max(0.0, equity * self.max_correlated_exposure_pct - corr_existing_eff)
+                cap_checks.append((corr_room_eff / lev, "CORRELATION_CONCENTRATION_CAP"))
 
+            # 7) Open stop-loss risk caps (portfolio-wide & optional per-strategy risk budget)
             sl = intent.indicators.get("stop_loss")
             if sl is not None and float(sl) > 0 and px > float(sl):
-                est_risk = float(intent.qty) * max(0.0, px - float(sl))
+                risk_per_share = max(0.0, px - float(sl))
             elif sym in ("SGOV", "BIL", "SHV"):
-                est_risk = 0.0
+                risk_per_share = 0.0
             else:
-                est_risk = notional * 0.035 * lev
-            if est_risk > rem_open_risk_usd + 1e-6:
-                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "PORTFOLIO_OPEN_RISK_CAP"})
-                continue
+                risk_per_share = px * 0.035 * lev
 
-            if slot.risk_budget_pct is not None and equity > 0:
-                slot_max_risk_usd = equity * (float(slot.risk_budget_pct) / 100.0)
-                if (strat_risk_used.get(sid, 0.0) + est_risk) > slot_max_risk_usd + 1e-6:
-                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_RISK_BUDGET_CAP"})
+            if risk_per_share > 0:
+                port_risk_room_usd = (rem_open_risk_usd / risk_per_share) * px
+                cap_checks.append((port_risk_room_usd, "PORTFOLIO_OPEN_RISK_CAP"))
+                if slot.risk_budget_pct is not None and equity > 0:
+                    slot_max_risk_usd = equity * (float(slot.risk_budget_pct) / 100.0)
+                    slot_rem_risk = max(0.0, slot_max_risk_usd - strat_risk_used.get(sid, 0.0))
+                    cap_checks.append(((slot_rem_risk / risk_per_share) * px, "STRATEGY_RISK_BUDGET_CAP"))
+
+            violated = [(room, reason) for room, reason in cap_checks if notional > room + 1e-6]
+            if violated:
+                if not self.resize_to_caps:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": violated[0][1]})
                     continue
+                tightest_room, tightest_reason = min(violated, key=lambda x: x[0])
+                clamped_qty = float(math.floor((max(0.0, tightest_room) + 1e-6) / px))
+                if clamped_qty < 1.0 or clamped_qty * px < self.min_order_usd:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": tightest_reason})
+                    continue
+                intent.qty = clamped_qty
+                notional = clamped_qty * px
+                if intent.target_weight is not None and orig_qty > 0:
+                    intent.target_weight = round(float(intent.target_weight) * (clamped_qty / orig_qty), 6)
+                intent.indicators["coord_resized_from_qty"] = orig_qty
+                intent.indicators["coord_limiting_cap"] = tightest_reason
+                report.resized_intents.append(
+                    {
+                        "symbol": sym,
+                        "strategy_id": sid,
+                        "from_qty": orig_qty,
+                        "to_qty": clamped_qty,
+                        "limiting_cap": tightest_reason,
+                    }
+                )
+
+            eff_notional = notional * lev
+            tech_add = eff_notional * tech_w
+            est_risk = float(intent.qty) * risk_per_share
 
             report.accepted_buys.append(intent)
             bought_symbols.add(sym)
@@ -756,8 +1037,11 @@ class PortfolioCoordinator:
             rem_open_risk_usd = max(0.0, rem_open_risk_usd - est_risk)
             strat_exp_used[sid] = strat_exp_used.get(sid, 0.0) + notional
             strat_risk_used[sid] = strat_risk_used.get(sid, 0.0) + est_risk
+            bucket_used[bkt] = bucket_used.get(bkt, 0.0) + notional
+            if sid in EXTENDED_HOURS_STRATEGY_IDS:
+                ext_hours_used += notional
             sym_eff_exposure[sym] = sym_eff_exposure.get(sym, 0.0) + eff_notional
-            if is_leveraged_etf(sym):
+            if is_leveraged_etf(sym) or is_inverse_etf(sym):
                 rem_lev_usd = max(0.0, rem_lev_usd - notional)
             if is_bull_leveraged_etf(sym):
                 has_bull_lev = True
@@ -768,6 +1052,7 @@ class PortfolioCoordinator:
             if sub and not (is_lev and self.exempt_leveraged_from_sector_caps):
                 sub_used[sub] = sub_used.get(sub, 0.0) + eff_notional
 
+        report.risk_bucket_used_usd = {k: round(v, 4) for k, v in bucket_used.items()}
         return report.accepted_sells + report.accepted_buys, report
 
     def generate_coordinated_signals(
