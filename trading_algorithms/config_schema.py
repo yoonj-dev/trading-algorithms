@@ -563,16 +563,28 @@ def _validate_spec_value(spec: ConfigFieldSpec, val: Any) -> tuple[bool, Any, st
     return True, val, None
 
 
+QUANT_SPLIT_CAP_BY_STRATEGY: dict[str, float] = {
+    "quant_on_tap": 0.05,
+    "quant_on_tap_why": 0.05,
+    "quant_alpha": 0.05,
+}
+QUANT_SPLIT_TOTAL_CAP: float = 0.15
+
+
 def validate_strategy_config(
     raw_params: dict[str, Any] | None,
     *,
     execution_mode: str = "live",
+    strategy_id: str | None = None,
 ) -> ValidationResult:
     """Validate and normalize strategy config, rejecting any safety-guard bypass in live/paper mode."""
     params = dict(raw_params or {})
     mode = str(execution_mode or "live").strip().lower()
     errors: list[str] = []
     resolved: dict[str, Any] = {spec.key: spec.default for spec in ALL_FIELD_SPECS.values()}
+    sid_norm = str(strategy_id or "").strip()
+    if sid_norm in QUANT_SPLIT_CAP_BY_STRATEGY and "capital_allocation_pct" not in params:
+        resolved["capital_allocation_pct"] = QUANT_SPLIT_CAP_BY_STRATEGY[sid_norm]
 
     for key, val in params.items():
         spec = ALL_FIELD_SPECS.get(key)
@@ -589,6 +601,13 @@ def validate_strategy_config(
             errors.append(err)
             continue
         resolved[key] = coerced
+
+    if sid_norm in QUANT_SPLIT_CAP_BY_STRATEGY:
+        cap_lim = QUANT_SPLIT_CAP_BY_STRATEGY[sid_norm]
+        if float(resolved.get("capital_allocation_pct", 0.0)) > cap_lim + 1e-9:
+            errors.append(
+                f"OUT_OF_RANGE:capital_allocation_pct={resolved['capital_allocation_pct']} > max {cap_lim} for {sid_norm}"
+            )
 
     # Cross-field consistency checks
     if resolved["leveraged_sleeve_target_pct"] > resolved["max_leveraged_exposure_pct"]:
@@ -676,36 +695,39 @@ STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
     "quant_on_tap": (
         ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Quant on Tap (Top Picks standalone).", "activation", label_ko="전략 활성화", description_ko="stock-api Top Picks 단독 전략 신규 진입 허용 여부."),
         ConfigFieldSpec("priority", 21, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
-        ConfigFieldSpec("capital_allocation_pct", 0.15, "float", "ratio", "Share of account equity allocated to Quant on Tap.", "allocation", 0.0, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Share of account equity allocated to Quant on Tap (max 5%).", "allocation", 0.0, 0.05, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율(상한 5%)."),
         ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
         ConfigFieldSpec("max_positions", 5, "int", "count", "Maximum concurrent open positions.", "positions", 1, 15, label_ko="최대 보유 종목 수", description_ko="동시 보유 최대 종목 수."),
         ConfigFieldSpec("min_quant_score", 85.0, "float", "score", "Minimum Stock on Tap quant score.", "selection", 50.0, 100.0, label_ko="최소 퀀트 점수", description_ko="Stock on Tap 퀀트 종합 점수 하한."),
         ConfigFieldSpec("min_risk_reward", 1.2, "float", "ratio", "Minimum net cost-adjusted Risk/Reward ratio.", "selection", 0.8, 5.0, label_ko="최소 순손익비", description_ko="거래비용 차감 후 최소 손익비."),
         ConfigFieldSpec("use_challenger_confirmation", True, "bool", "flag", "Apply Challenger v2 shadow confirmation bonus.", "selection", label_ko="Challenger v2 교차검증", description_ko="Challenger v2 섀도우 엔진 확인 시 가점을 부여합니다."),
+        ConfigFieldSpec("exit_on_source_drop", True, "bool", "flag", "Exit immediately when ticker drops out of qualifying Top Picks.", "exits", label_ko="탑픽 이탈 시 즉시 매도", description_ko="Top Picks 목록에서 제외되면 즉시 매도합니다."),
         ConfigFieldSpec("cost_bps", 18.0, "float", "bps", "Estimated round-trip transaction cost for net RRR check.", "costs", 0.0, 100.0, label_ko="왕복 거래비용(bps)", description_ko="순손익비 계산에 반영되는 왕복 수수료·슬리피지(bps)."),
         ConfigFieldSpec("regime_suitability", _default_regime_map("quant_on_tap"), "dict", "map", "Market regime sizing multipliers.", "regime", label_ko="국면별 적합도 배수", description_ko="시장 국면별 자본·주문 배수 설정."),
     ),
     "quant_on_tap_why": (
         ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Quant on Tap Why (why-stock catalyst standalone).", "activation", label_ko="전략 활성화", description_ko="why-stock 촉매 단독 전략 신규 진입 허용 여부."),
         ConfigFieldSpec("priority", 23, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
-        ConfigFieldSpec("capital_allocation_pct", 0.10, "float", "ratio", "Share of account equity allocated to Quant on Tap Why.", "allocation", 0.0, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Share of account equity allocated to Quant on Tap Why (max 5%).", "allocation", 0.0, 0.05, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율(상한 5%)."),
         ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
         ConfigFieldSpec("max_positions", 5, "int", "count", "Maximum concurrent open positions.", "positions", 1, 15, label_ko="최대 보유 종목 수", description_ko="동시 보유 최대 종목 수."),
         ConfigFieldSpec("max_why_age_hours", 36.0, "float", "hours", "Maximum freshness age for why-stock catalysts.", "selection", 1.0, 168.0, label_ko="촉매 최신성 한도(시간)", description_ko="why-stock 촉매 유효 시간."),
         ConfigFieldSpec("min_trigger_score", 0.0, "float", "score", "Minimum why-stock trigger_score.", "selection", 0.0, 500.0, label_ko="최소 트리거 점수", description_ko="why-stock trigger_score 하한."),
         ConfigFieldSpec("require_high_confidence", False, "bool", "flag", "Require high-confidence why-stock catalysts only.", "selection", label_ko="높은 신뢰도만 허용", description_ko="confidence=high 촉매만 매수 후보로 허용합니다."),
         ConfigFieldSpec("avoid_why_negative_catalyst", True, "bool", "flag", "Exit/avoid fresh negative why-stock catalysts.", "selection", label_ko="악재 촉매 회피", description_ko="최근 부정 촉매 감지 시 신규 진입 차단 및 청산."),
+        ConfigFieldSpec("exit_on_source_drop", True, "bool", "flag", "Exit immediately when positive why-stock catalyst disappears.", "exits", label_ko="촉매 소멸 시 즉시 매도", description_ko="why-stock 긍정 촉매에서 제외되면 즉시 매도합니다."),
         ConfigFieldSpec("regime_suitability", _default_regime_map("quant_on_tap_why"), "dict", "map", "Market regime sizing multipliers.", "regime", label_ko="국면별 적합도 배수", description_ko="시장 국면별 자본·주문 배수 설정."),
     ),
     "quant_alpha": (
         ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Quant Alpha (alpha-on-tap smart money standalone).", "activation", label_ko="전략 활성화", description_ko="alpha-on-tap 스마트머니 단독 전략 신규 진입 허용 여부."),
         ConfigFieldSpec("priority", 26, "int", "rank", "Execution priority (lower runs first).", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
-        ConfigFieldSpec("capital_allocation_pct", 0.10, "float", "ratio", "Share of account equity allocated to Quant Alpha.", "allocation", 0.0, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Share of account equity allocated to Quant Alpha (max 5%).", "allocation", 0.0, 0.05, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율(상한 5%)."),
         ConfigFieldSpec("risk_budget_pct", 1.0, "float", "pct", "Per-strategy open stop-loss risk budget (% of equity).", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
         ConfigFieldSpec("max_positions", 5, "int", "count", "Maximum concurrent open positions.", "positions", 1, 15, label_ko="최대 보유 종목 수", description_ko="동시 보유 최대 종목 수."),
         ConfigFieldSpec("min_holder_count", 1, "int", "count", "Minimum ETF/13F smart-money holders.", "selection", 1, 20, label_ko="최소 보유 기관 수", description_ko="ETF·13F 구루 최소 보유 수."),
         ConfigFieldSpec("avoid_net_selling", True, "bool", "flag", "Skip tickers where 13F sellCount exceeds buyCount.", "selection", label_ko="순매도 종목 제외", description_ko="13F 매도 건수가 매수 건수보다 많은 종목을 제외합니다."),
         ConfigFieldSpec("max_feed_age_hours", 168.0, "float", "hours", "Maximum freshness age for alpha-on-tap feed.", "selection", 1.0, 720.0, label_ko="피드 최신성 한도(시간)", description_ko="alpha-on-tap 스마트머니 피드 유효 시간."),
+        ConfigFieldSpec("exit_on_source_drop", True, "bool", "flag", "Exit immediately when ticker drops out of eligible smart-money holdings.", "exits", label_ko="스마트머니 이탈 시 즉시 매도", description_ko="스마트머니 보유 목록에서 제외되거나 순매도로 전환되면 즉시 매도합니다."),
         ConfigFieldSpec("regime_suitability", _default_regime_map("quant_alpha"), "dict", "map", "Market regime sizing multipliers.", "regime", label_ko="국면별 적합도 배수", description_ko="시장 국면별 자본·주문 배수 설정."),
     ),
     "swing_trend_following": (
@@ -829,6 +851,26 @@ STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
         ConfigFieldSpec("vix_max_entry", 25.0, "float", "index", "Maximum VIX for new leveraged entries.", "regime", 15.0, 40.0, label_ko="진입 최대 VIX", description_ko="레버리지 신규 진입 허용 최대 VIX 임계치."),
         ConfigFieldSpec("regime_suitability", _default_regime_map("leveraged_trend_sleeve"), "dict", "map", "Market regime sizing multipliers.", "regime", label_ko="국면별 적합도 배수", description_ko="시장 국면별 자본·주문 배수 설정."),
     ),
+    "premarket_gap_catalyst": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Pre-Market Gap Catalyst.", "activation", label_ko="전략 활성화", description_ko="프리장 갭·촉매 선점 신규 진입 허용."),
+        ConfigFieldSpec("priority", 16, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("min_gap_pct", 2.0, "float", "pct", "Minimum pre-market gap %.", "selection", 0.5, 10.0, label_ko="최소 갭 상승률", description_ko="전일 종가 대비 최소 프리장 상승 갭(%)."),
+        ConfigFieldSpec("max_gap_pct", 8.0, "float", "pct", "Maximum pre-market gap %.", "selection", 2.0, 20.0, label_ko="최대 갭 상승률", description_ko="과도한 추격 매수 방지용 최대 상승 갭(%)."),
+        ConfigFieldSpec("max_extended_spread_bps", 45.0, "float", "bps", "Maximum pre-market bid/ask spread (bps).", "execution", 10.0, 150.0, label_ko="최대 호가 스프레드(bps)", description_ko="프리장 10호가 스프레드 상한(bps)."),
+        ConfigFieldSpec("max_holding_days", 3, "int", "days", "Maximum holding period.", "exits", 1, 10, label_ko="최대 보유 기간", description_ko="프리장 갭 선점 최대 보유 거래일."),
+    ),
+    "afterhours_catalyst_drift": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for After-Hours Catalyst Drift.", "activation", label_ko="전략 활성화", description_ko="애프터장 촉매·반등 신규 진입 허용."),
+        ConfigFieldSpec("priority", 17, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Allocated equity share.", "allocation", 0.05, 1.0, label_ko="자본 배분 비중", description_ko="계좌 순자산 대비 배정 비율."),
+        ConfigFieldSpec("risk_budget_pct", 1.2, "float", "pct", "Open risk budget.", "allocation", 0.25, 10.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("min_drift_pct", 2.5, "float", "pct", "Minimum after-hours catalyst drift %.", "selection", 0.5, 10.0, label_ko="최소 촉매 상승률", description_ko="실적·호재 기반 최소 애프터장 상승률(%)."),
+        ConfigFieldSpec("enable_oversold_bounce", True, "bool", "flag", "Allow catalyst-free oversold dip bounce entries.", "selection", label_ko="과매도 반등 모드", description_ko="악재 없는 우량주 급락(-3~-6.5%) 반등 진입 허용."),
+        ConfigFieldSpec("max_extended_spread_bps", 60.0, "float", "bps", "Maximum after-hours bid/ask spread (bps).", "execution", 10.0, 200.0, label_ko="최대 호가 스프레드(bps)", description_ko="애프터장 10호가 스프레드 상한(bps)."),
+        ConfigFieldSpec("max_holding_days", 3, "int", "days", "Maximum holding period.", "exits", 1, 10, label_ko="최대 보유 기간", description_ko="애프터장 촉매·반등 최대 보유 거래일."),
+    ),
 }
 
 
@@ -841,15 +883,23 @@ def validate_multi_strategy_config(
     errors: list[str] = []
     resolved_all: dict[str, dict[str, Any]] = {}
     enabled_alloc_sum = 0.0
+    quant_split_sum = 0.0
 
     for sid, raw_cfg in config_by_strategy.items():
-        res = validate_strategy_config(raw_cfg, execution_mode=execution_mode)
+        res = validate_strategy_config(raw_cfg, execution_mode=execution_mode, strategy_id=sid)
         if not res.valid:
             errors.extend(f"{sid}:{e}" for e in res.errors)
         resolved_all[sid] = res.resolved_params
         if res.resolved_params.get("enabled", True):
-            enabled_alloc_sum += float(res.resolved_params.get("capital_allocation_pct", 0.0))
+            alloc_val = float(res.resolved_params.get("capital_allocation_pct", 0.0))
+            enabled_alloc_sum += alloc_val
+            if sid in QUANT_SPLIT_CAP_BY_STRATEGY:
+                quant_split_sum += alloc_val
 
+    if quant_split_sum > QUANT_SPLIT_TOTAL_CAP + 1e-6:
+        errors.append(
+            f"CROSS_STRATEGY:sum of enabled quant split strategies ({quant_split_sum:.4f}) exceeds {QUANT_SPLIT_TOTAL_CAP}"
+        )
     if enabled_alloc_sum > 1.0 + 1e-6:
         errors.append(
             f"CROSS_STRATEGY:sum of enabled capital_allocation_pct ({enabled_alloc_sum:.4f}) exceeds 1.0"

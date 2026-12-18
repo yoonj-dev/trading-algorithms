@@ -97,7 +97,31 @@ STRATEGY_ALLOCATION_PROFILES: dict[str, dict[str, Any]] = {
         "base_weight": 1.25,
         "leverage_bucket": "none",
         "is_pure_leveraged": False,
-        "label_ko": "On Tap 퀀트 추천주",
+        "label_ko": "On Tap 퀀트 추천주 (구형 통합)",
+    },
+    "quant_on_tap": {
+        "beta_tier": 0.55,
+        "base_weight": 0.50,
+        "max_allocation_pct": 0.05,
+        "leverage_bucket": "none",
+        "is_pure_leveraged": False,
+        "label_ko": "Quant on Tap (Top Picks)",
+    },
+    "quant_on_tap_why": {
+        "beta_tier": 0.65,
+        "base_weight": 0.50,
+        "max_allocation_pct": 0.05,
+        "leverage_bucket": "none",
+        "is_pure_leveraged": False,
+        "label_ko": "Quant on Tap Why (Catalyst)",
+    },
+    "quant_alpha": {
+        "beta_tier": 0.50,
+        "base_weight": 0.50,
+        "max_allocation_pct": 0.05,
+        "leverage_bucket": "none",
+        "is_pure_leveraged": False,
+        "label_ko": "Quant Alpha (Smart Money)",
     },
     "swing_trend_following": {
         "beta_tier": 0.65,
@@ -482,7 +506,11 @@ def compute_auto_allocations(
     used_by_pure_lev = sum(pure_lev_allocs.values())
     rem_budget = max(0.0, deployable_budget - used_by_pure_lev)
     non_pure_caps = {
-        sid: min(max_single_cap, float(strategy_configs[sid].get("max_allocation_pct", max_single_cap)))
+        sid: min(
+            max_single_cap,
+            float(STRATEGY_ALLOCATION_PROFILES.get(sid, {}).get("max_allocation_pct", max_single_cap)),
+            float(strategy_configs[sid].get("max_allocation_pct", max_single_cap)),
+        )
         for sid in non_pure_sids
     }
     non_pure_allocs = _distribute_with_caps(

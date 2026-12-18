@@ -40,6 +40,8 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 1.0,
         "bear_market_tactical": 0.0,
         "leveraged_trend_sleeve": 1.0,
+        "premarket_gap_catalyst": 1.0,
+        "afterhours_catalyst_drift": 1.0,
     },
     "NEUTRAL_ROTATION": {
         "intraday_market_reactive": 0.6,
@@ -58,6 +60,8 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.8,
         "bear_market_tactical": 0.0,
         "leveraged_trend_sleeve": 1.0,
+        "premarket_gap_catalyst": 0.8,
+        "afterhours_catalyst_drift": 0.8,
     },
     "RISK_OFF_DEFENSIVE": {
         "intraday_market_reactive": 0.0,
@@ -76,6 +80,8 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.4,
         "bear_market_tactical": 1.0,
         "leveraged_trend_sleeve": 0.5,
+        "premarket_gap_catalyst": 0.4,
+        "afterhours_catalyst_drift": 0.4,
     },
     "CRISIS_HALT": {
         "intraday_market_reactive": 0.0,
@@ -94,6 +100,8 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.0,
         "bear_market_tactical": 0.8,
         "leveraged_trend_sleeve": 0.0,
+        "premarket_gap_catalyst": 0.0,
+        "afterhours_catalyst_drift": 0.0,
     },
 }
 

@@ -57,6 +57,7 @@ class QuantOnTapWhyStrategy(BaseStrategy):
         "capital_allocation_pct": 1.0,
         "use_unsettled_sell_proceeds": False,
         "enforce_position_ownership": True,
+        "exit_on_source_drop": True,
     }
 
     def generate_signals(
@@ -71,6 +72,7 @@ class QuantOnTapWhyStrategy(BaseStrategy):
         min_trigger_score = float(params.get("min_trigger_score", 0.0))
         require_high_conf = bool(params.get("require_high_confidence", False))
         avoid_why_neg = bool(params.get("avoid_why_negative_catalyst", True))
+        exit_on_drop = bool(params.get("exit_on_source_drop", True))
         max_positions = max(1, int(params.get("max_positions", 5)))
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.14)))
         min_holding_days = max(0, int(params.get("min_holding_days", 1)))
@@ -93,6 +95,11 @@ class QuantOnTapWhyStrategy(BaseStrategy):
         regime = evaluate_market_regime(as_of, market_data, context)
         buffer_rate = 0.0020
         min_order_usd = 25.0
+
+        why_feed_ready = bool(context is not None and context.why_stock_by_ticker)
+        if why_feed_ready and context and context.statuses and "why_stock" in context.statuses:
+            from trading_algorithms.data_quality import is_feed_fresh
+            why_feed_ready = is_feed_fresh(context, "why_stock", max_age_hours=max_why_age_hours)[0]
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
@@ -126,6 +133,11 @@ class QuantOnTapWhyStrategy(BaseStrategy):
             holding_days = count_trading_days_since(bars, pos.entry_date, as_of) if pos.entry_date else min_holding_days
             sma20 = calc_sma(bars, 20)
             why_info = evaluate_why_catalyst(context, sym, max_age_hours=max_why_age_hours)
+            why_still_eligible = (
+                bool(why_info["is_positive_catalyst"])
+                and float(why_info["trigger_score"]) >= min_trigger_score
+                and (not require_high_conf or why_info["confidence"] == "high")
+            )
 
             exit_reasons: list[str] = []
             if stop_level is not None and close <= stop_level:
@@ -134,6 +146,8 @@ class QuantOnTapWhyStrategy(BaseStrategy):
                 exit_reasons.append(f"take_profit(close={close:.2f}>={target_level:.2f})")
             elif avoid_why_neg and why_info["is_negative_catalyst"]:
                 exit_reasons.append("why_negative_catalyst")
+            elif exit_on_drop and why_feed_ready and not why_still_eligible:
+                exit_reasons.append("dropped_from_why_catalyst")
             elif (
                 holding_days >= min_holding_days
                 and not why_info["is_positive_catalyst"]

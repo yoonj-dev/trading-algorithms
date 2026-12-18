@@ -35,6 +35,8 @@ class LiveQuote:
     as_of: str | None = None  # ISO-8601 UTC timestamp
     bid: float | None = None
     ask: float | None = None
+    bid_qty: float | None = None
+    ask_qty: float | None = None
     vwap: float | None = None
     avg_daily_volume: float | None = None
     halted: bool = False

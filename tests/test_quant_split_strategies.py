@@ -154,3 +154,48 @@ def test_quant_alpha_isolated_to_smart_money() -> None:
         assert "alpha_on_tap" in b.feeds_used
         assert "stock_api" not in b.feeds_used
         assert "why_stock" not in b.feeds_used
+
+
+def test_split_strategies_exit_immediately_on_source_drop_even_above_sma20() -> None:
+    from trading_algorithms.models import Position
+
+    # Price is trending UP (100 -> above SMA20), yet dropped from source feed -> MUST sell immediately!
+    market_data = {
+        "SPY": _bars(500.0),
+        "QQQ": _bars(450.0),
+        "GONE_TP": _bars(100.0),
+        "GONE_WHY": _bars(100.0),
+        "GONE_SM": _bars(100.0),
+        "AAA": _bars(100.0),
+    }
+    pf = PortfolioState(
+        as_of="2026-07-30",
+        cash_usd=5000.0,
+        buying_power_usd=5000.0,
+        holdings_value_usd=3000.0,
+        total_equity_usd=8000.0,
+        positions={
+            "GONE_TP": Position("GONE_TP", "NY", 10.0, 10.0, 99.0, 101.0, 1010.0, 20.0, owner_strategy_id="quant_on_tap"),
+            "GONE_WHY": Position("GONE_WHY", "NY", 10.0, 10.0, 99.0, 101.0, 1010.0, 20.0, owner_strategy_id="quant_on_tap_why"),
+            "GONE_SM": Position("GONE_SM", "NY", 10.0, 10.0, 99.0, 101.0, 1010.0, 20.0, owner_strategy_id="quant_alpha"),
+        },
+    )
+    ctx = _make_context()
+    ctx.live_quotes.update({"GONE_TP": 101.0, "GONE_WHY": 101.0, "GONE_SM": 101.0})
+
+    sells_tp = [i for i in QuantOnTapStrategy(params={"enabled": False}).generate_signals("2026-07-30", market_data, pf, ctx) if i.side == "sell"]
+    assert len(sells_tp) == 1 and sells_tp[0].symbol == "GONE_TP"
+    assert "dropped_from_top_picks" in sells_tp[0].rationale_summary
+
+    sells_why = [i for i in QuantOnTapWhyStrategy(params={"enabled": False}).generate_signals("2026-07-30", market_data, pf, ctx) if i.side == "sell"]
+    assert len(sells_why) == 1 and sells_why[0].symbol == "GONE_WHY"
+    assert "dropped_from_why_catalyst" in sells_why[0].rationale_summary
+
+    sells_sm = [i for i in QuantAlphaStrategy(params={"enabled": False}).generate_signals("2026-07-30", market_data, pf, ctx) if i.side == "sell"]
+    assert len(sells_sm) == 1 and sells_sm[0].symbol == "GONE_SM"
+    assert "dropped_from_smart_money" in sells_sm[0].rationale_summary
+
+    # Offline/empty feed must NOT panic-sell
+    empty_ctx = MarketContext(fetched_at="2026-07-30T15:00:00+00:00", execution_mode="backtest")
+    assert QuantOnTapStrategy(params={"enabled": False}).generate_signals("2026-07-30", market_data, pf, empty_ctx) == []
+

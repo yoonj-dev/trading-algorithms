@@ -396,9 +396,11 @@ def test_p1_regime_scaling_no_double_counting_and_korean_schema_completeness() -
     assert approved_scaled[0].qty == 6.0  # 10 * 0.6
     assert approved_pre[0].qty == 10.0    # not double-counted
 
-    # Schema completeness: all 13 strategies + 100% Korean label_ko & description_ko
+    # Schema completeness: all registered strategies + 100% Korean label_ko & description_ko
+    from trading_algorithms import list_default_strategies
+
     schema = export_config_schema()
-    assert len(schema["strategies"]) == 13
+    assert len(schema["strategies"]) == len(list_default_strategies()) >= 18
     assert len(schema["allocation_preferences"]) == len(ALLOCATION_PREFERENCE_SPECS)
     assert set(schema["allocation_presets"].keys()) == {"conservative", "balanced", "aggressive", "ultra_aggressive"}
     for group_name in ("safety_guards", "policy_fields", "allocation_preferences"):

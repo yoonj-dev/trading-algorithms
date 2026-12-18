@@ -23,6 +23,7 @@ class QuantOnTapStrategy(OnTapQuantPicksStrategy):
         "use_smart_money_bonus": False,
         "use_why_catalyst_bonus": False,
         "avoid_why_negative_catalyst": False,
+        "exit_on_source_drop": True,
     }
 
     def generate_signals(
@@ -39,6 +40,7 @@ class QuantOnTapStrategy(OnTapQuantPicksStrategy):
             "use_smart_money_bonus": False,
             "use_why_catalyst_bonus": False,
             "avoid_why_negative_catalyst": False,
+            "exit_on_source_drop": bool(orig_params.get("exit_on_source_drop", True)),
         }
         try:
             return super().generate_signals(as_of, market_data, portfolio, context)

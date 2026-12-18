@@ -82,6 +82,7 @@ from trading_algorithms.risk_rules import (
 from trading_algorithms.sizing import SizingResult, calculate_risk_based_size
 from trading_algorithms.strategies import (
     STRATEGY_REGISTRY,
+    AfterHoursCatalystDriftStrategy,
     BaseStrategy,
     BearMarketTacticalStrategy,
     EarningsSurpriseMomentumStrategy,
@@ -95,6 +96,7 @@ from trading_algorithms.strategies import (
     QuantOnTapStrategy,
     QuantOnTapWhyStrategy,
     OpeningRangeBreakoutStrategy,
+    PreMarketGapCatalystStrategy,
     RelativeStrengthRotationStrategy,
     ShortTermMeanReversionStrategy,
     SwingTrendFollowingStrategy,
@@ -138,9 +140,11 @@ __all__ = [
     "FeedStatus",
     "GICS_SECTOR_ETFS",
     "IntradayMarketReactiveStrategy",
+    "AfterHoursCatalystDriftStrategy",
     "IntradayMarketReactiveV2Baseline",
     "LeveragedTrendSleeveStrategy",
     "LiveQuote",
+    "PreMarketGapCatalystStrategy",
     "MarketContext",
     "MarketRegimeSnapshot",
     "OHLCVBar",

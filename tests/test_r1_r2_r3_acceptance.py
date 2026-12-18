@@ -297,7 +297,11 @@ class TestR1M1Contracts:
 class TestR2R3PolicyInvariants:
     @staticmethod
     def _canonical_m2_configs() -> dict[str, dict[str, Any]]:
-        if M2_CONFIG_PATH.exists():
+        try:
+            has_m2 = M2_CONFIG_PATH.exists()
+        except OSError:
+            has_m2 = False
+        if has_m2:
             raw = json.loads(M2_CONFIG_PATH.read_text(encoding="utf-8"))
             return {sp["strategy_id"]: dict(sp["params"]) for sp in raw["active_strategies"]}
         return {

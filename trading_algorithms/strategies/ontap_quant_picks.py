@@ -76,6 +76,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         "capital_allocation_pct": 1.0,
         "use_unsettled_sell_proceeds": False,
         "enforce_position_ownership": True,
+        "exit_on_source_drop": False,
     }
 
     def _is_owned_by_strategy(
@@ -255,6 +256,23 @@ class OnTapQuantPicksStrategy(BaseStrategy):
             min_data_quality_score=min_data_quality_score,
             require_rrr_gate=require_rrr_gate,
         )
+        exit_on_drop = bool(params.get("exit_on_source_drop", False))
+        held_qualifying = (
+            self._collect_qualifying_picks(
+                context,
+                horizons,
+                min_quant_score,
+                enforce_freshness=enforce_freshness,
+                max_feed_age_hours=max_feed_age_hours,
+                min_data_quality_score=min_data_quality_score,
+                require_rrr_gate=False,
+            )
+            if exit_on_drop
+            else qualifying
+        )
+        top_picks_feed_ready = bool(context is not None and context.top_picks)
+        if top_picks_feed_ready and enforce_freshness and context and context.statuses and "stock_api_top_picks" in context.statuses:
+            top_picks_feed_ready = is_feed_fresh(context, "stock_api_top_picks", max_age_hours=max_feed_age_hours)[0]
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
@@ -317,6 +335,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                 exit_reasons.append(f"stop_loss(close={close:.2f}<={stop_level:.2f})")
             elif target_level is not None and close >= target_level:
                 exit_reasons.append(f"take_profit(close={close:.2f}>={target_level:.2f})")
+            elif exit_on_drop and top_picks_feed_ready and sym not in held_qualifying:
+                exit_reasons.append("dropped_from_top_picks")
             elif (
                 holding_days >= min_holding_days
                 and pick is None

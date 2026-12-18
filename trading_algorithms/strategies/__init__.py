@@ -1,9 +1,10 @@
-"""Strategy registry and public exports for trading_algorithms (16 strategies)."""
+"""Strategy registry and public exports for trading_algorithms (18 strategies)."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from trading_algorithms.strategies.afterhours_catalyst_drift import AfterHoursCatalystDriftStrategy
 from trading_algorithms.strategies.base import BaseStrategy
 from trading_algorithms.strategies.bear_market_tactical import BearMarketTacticalStrategy
 from trading_algorithms.strategies.earnings_surprise_momentum import EarningsSurpriseMomentumStrategy
@@ -16,6 +17,7 @@ from trading_algorithms.strategies.intraday_market_reactive import (
 from trading_algorithms.strategies.leveraged_trend_sleeve import LeveragedTrendSleeveStrategy
 from trading_algorithms.strategies.ontap_quant_picks import OnTapQuantPicksStrategy
 from trading_algorithms.strategies.opening_range_breakout import OpeningRangeBreakoutStrategy
+from trading_algorithms.strategies.premarket_gap_catalyst import PreMarketGapCatalystStrategy
 from trading_algorithms.strategies.quant_alpha import QuantAlphaStrategy
 from trading_algorithms.strategies.quant_on_tap import QuantOnTapStrategy
 from trading_algorithms.strategies.quant_on_tap_why import QuantOnTapWhyStrategy
@@ -45,6 +47,9 @@ STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     EventDrivenMomentumStrategy.strategy_id: EventDrivenMomentumStrategy,
     BearMarketTacticalStrategy.strategy_id: BearMarketTacticalStrategy,
     LeveragedTrendSleeveStrategy.strategy_id: LeveragedTrendSleeveStrategy,
+    # Extended-hours tactical sleeves (Meritz 10-level orderbook)
+    PreMarketGapCatalystStrategy.strategy_id: PreMarketGapCatalystStrategy,
+    AfterHoursCatalystDriftStrategy.strategy_id: AfterHoursCatalystDriftStrategy,
     # Comparison-only v2 baseline
     IntradayMarketReactiveV2Baseline.strategy_id: IntradayMarketReactiveV2Baseline,
 }
@@ -87,6 +92,8 @@ __all__ = [
     "EventDrivenMomentumStrategy",
     "BearMarketTacticalStrategy",
     "LeveragedTrendSleeveStrategy",
+    "PreMarketGapCatalystStrategy",
+    "AfterHoursCatalystDriftStrategy",
     "STRATEGY_REGISTRY",
     "get_strategy",
     "list_default_strategies",

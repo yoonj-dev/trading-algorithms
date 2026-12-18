@@ -58,7 +58,7 @@ class _Stub(BaseStrategy):
 class TestTwelveStrategyRegistryAndSchema:
     def test_registry_and_korean_schema_cover_all_12_strategies(self) -> None:
         strats = list_default_strategies()
-        assert len(strats) == 16
+        assert len(strats) == 18
         sids = {s.strategy_id for s in strats}
         expected = {
             "intraday_market_reactive",
@@ -77,12 +77,14 @@ class TestTwelveStrategyRegistryAndSchema:
             "event_driven_momentum",
             "bear_market_tactical",
             "leveraged_trend_sleeve",
+            "premarket_gap_catalyst",
+            "afterhours_catalyst_drift",
         }
         assert sids == expected
         schema = export_config_schema()
         assert set(schema["strategies"].keys()) == expected
-        # Verify Korean labels & descriptions on new aggressive strategies
-        for sid in ("earnings_surprise_momentum", "opening_range_breakout", "short_term_mean_reversion", "relative_strength_rotation", "volatility_contraction_breakout", "event_driven_momentum", "bear_market_tactical", "leveraged_trend_sleeve"):
+        # Verify Korean labels & descriptions on new aggressive & extended-hours strategies
+        for sid in ("earnings_surprise_momentum", "opening_range_breakout", "short_term_mean_reversion", "relative_strength_rotation", "volatility_contraction_breakout", "event_driven_momentum", "bear_market_tactical", "leveraged_trend_sleeve", "premarket_gap_catalyst", "afterhours_catalyst_drift"):
             fields = schema["strategies"][sid]
             assert any(f.get("label_ko") and f.get("description_ko") for f in fields)
 
@@ -278,9 +280,9 @@ class TestTwelveStrategyEvaluation:
     def test_twelve_strategy_evaluation_returns_extended_metrics_and_correlations(self) -> None:
         res = run_twelve_strategy_evaluation(n_days=20, warmup_days=35, seed=19)
         assert res["evaluation_kind"] == "synthetic_stress_test"
-        assert res["strategy_count"] == 16
-        assert len(res["individual_strategies"]) == 16
-        assert len(res["strategy_correlation_matrix"]) == 16
+        assert res["strategy_count"] == 18
+        assert len(res["individual_strategies"]) == 18
+        assert len(res["strategy_correlation_matrix"]) == 18
         for metric_key in ("return_pct", "cagr_pct", "mdd_pct", "sharpe", "sortino", "calmar", "profit_factor", "win_rate_pct"):
             assert metric_key in res["all_12_combined"]
         assert "delta_return_pct" in res["incremental_12_vs_5"]

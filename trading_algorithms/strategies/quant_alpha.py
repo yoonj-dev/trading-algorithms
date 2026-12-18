@@ -57,6 +57,7 @@ class QuantAlphaStrategy(BaseStrategy):
         "capital_allocation_pct": 1.0,
         "use_unsettled_sell_proceeds": False,
         "enforce_position_ownership": True,
+        "exit_on_source_drop": True,
     }
 
     def generate_signals(
@@ -71,6 +72,7 @@ class QuantAlphaStrategy(BaseStrategy):
         max_feed_age_hours = float(params.get("max_feed_age_hours", 168.0))
         min_holder_count = max(1, int(params.get("min_holder_count", 1)))
         avoid_net_selling = bool(params.get("avoid_net_selling", True))
+        exit_on_drop = bool(params.get("exit_on_source_drop", True))
         max_positions = max(1, int(params.get("max_positions", 5)))
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.14)))
         min_holding_days = max(0, int(params.get("min_holding_days", 1)))
@@ -98,6 +100,7 @@ class QuantAlphaStrategy(BaseStrategy):
         if enforce_freshness and context and context.statuses and "alpha_on_tap" in context.statuses:
             sm_fresh = is_feed_fresh(context, "alpha_on_tap", max_age_hours=max_feed_age_hours)[0]
         smart_money_map = context.smart_money if (context and sm_fresh and isinstance(context.smart_money, dict)) else {}
+        sm_feed_ready = bool(context is not None and sm_fresh and smart_money_map)
 
         sell_intents: list[OrderIntent] = []
         exited_symbols: set[str] = set()
@@ -130,17 +133,29 @@ class QuantAlphaStrategy(BaseStrategy):
 
             holding_days = count_trading_days_since(bars, pos.entry_date, as_of) if pos.entry_date else min_holding_days
             sma20 = calc_sma(bars, 20)
-            in_smart_money = sym in smart_money_map
+            sm_rec = smart_money_map.get(sym) if isinstance(smart_money_map, dict) else None
+            sm_still_eligible = False
+            if isinstance(sm_rec, dict):
+                hc = int(sm_rec.get("holder_count") or 0)
+                gl = sm_rec.get("guru_held_by") if isinstance(sm_rec.get("guru_held_by"), list) else []
+                el_ = sm_rec.get("etf_held_by") if isinstance(sm_rec.get("etf_held_by"), list) else []
+                if hc <= 0:
+                    hc = len(gl) + len(el_)
+                bc = int(sm_rec.get("buyCount") or 0)
+                sc = int(sm_rec.get("sellCount") or 0)
+                sm_still_eligible = (hc >= min_holder_count) and not (avoid_net_selling and sc > 0 and sc > bc)
 
             exit_reasons: list[str] = []
             if stop_level is not None and close <= stop_level:
                 exit_reasons.append(f"stop_loss(close={close:.2f}<={stop_level:.2f})")
             elif target_level is not None and close >= target_level:
                 exit_reasons.append(f"take_profit(close={close:.2f}>={target_level:.2f})")
+            elif exit_on_drop and sm_feed_ready and not sm_still_eligible:
+                exit_reasons.append("dropped_from_smart_money")
             elif (
                 holding_days >= min_holding_days
                 and sm_fresh
-                and not in_smart_money
+                and not sm_still_eligible
                 and sma20 is not None
                 and close < sma20
             ):
