@@ -368,10 +368,10 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         if allocated_equity <= 0 or not qualifying or not regime.allow_new_entries:
             return sell_intents
 
-        if not self.account_risk_allows_entry(portfolio):
+        if not self.account_risk_allows_entry(portfolio, context):
             return sell_intents
 
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             return sell_intents
 
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:

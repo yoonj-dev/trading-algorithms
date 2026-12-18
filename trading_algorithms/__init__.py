@@ -1,7 +1,16 @@
 """Public trading-algorithms package (v3.1 — Risk-Aware Market Reactive)."""
 
+from trading_algorithms.allocation import (
+    ALLOCATION_PRESETS,
+    STRATEGY_ALLOCATION_PROFILES,
+    AllocationPreferences,
+    AllocationResult,
+    apply_auto_allocations_to_configs,
+    compute_auto_allocations,
+)
 from trading_algorithms.config_schema import (
     ALL_FIELD_SPECS,
+    ALLOCATION_PREFERENCE_SPECS,
     POLICY_FIELD_SPECS,
     SAFETY_GUARD_SPECS,
     SCHEMA_VERSION,
@@ -9,14 +18,17 @@ from trading_algorithms.config_schema import (
     ConfigFieldSpec,
     ValidationResult,
     export_config_schema,
+    validate_allocation_preferences,
     validate_multi_strategy_config,
     validate_strategy_config,
 )
 from trading_algorithms.data_quality import (
     has_sufficient_live_coverage,
     is_feed_fresh,
+    is_point_in_time_available,
     parse_iso_utc,
     validate_live_quote,
+    validate_vix_and_underlying,
 )
 from trading_algorithms.models import (
     AccountRiskState,
@@ -89,6 +101,7 @@ from trading_algorithms.strategies import (
     list_default_strategies,
 )
 from trading_algorithms.universe import (
+    CASH_PARKING_ETFS,
     CROSS_SECTOR_LIQUID_SEED,
     ETF_UNDERLYING_GROUP_MAP,
     GICS_SECTOR_ETFS,
@@ -96,14 +109,17 @@ from trading_algorithms.universe import (
     LEVERAGED_INVERSE_ETFS,
     SUB_INDUSTRY_ETFS,
     TICKER_GICS_SECTOR_MAP,
+    UNDERLYING_TECH_OVERLAP_WEIGHTS,
     build_dynamic_universe,
     compute_avg_dollar_volume,
     compute_rvol,
     get_etf_direction,
+    get_tech_overlap_weight,
     get_ticker_gics_sector,
     get_underlying_group,
     is_bear_leveraged_etf,
     is_bull_leveraged_etf,
+    is_cash_parking_etf,
     is_inverse_etf,
     is_leveraged_etf,
 )

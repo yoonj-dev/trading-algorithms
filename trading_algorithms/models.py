@@ -17,6 +17,7 @@ class OHLCVBar:
     rsi: float | None = None
     mfi: float | None = None
     vwap: float | None = None
+    available_at: str | None = None  # optional ISO-8601 UTC point-in-time availability timestamp
 
 
 @dataclass(slots=True)
@@ -126,17 +127,29 @@ class PortfolioState:
     pending_sell_symbols: set[str] = field(default_factory=set)
     reserved_buying_power_usd: float = 0.0
     pending_orders: list[PendingOrder] = field(default_factory=list)
-    account_risk: AccountRiskState = field(default_factory=AccountRiskState)
+    account_risk: AccountRiskState | None = field(default_factory=AccountRiskState)
+    # Broker-domain cash vs. foreign-currency RP separation (RP is broker-managed, never algorithm-traded)
+    broker_orderable_cash_usd: float | None = None
+    broker_rp_balance_usd: float = 0.0
 
     def effective_available_buying_power_usd(self) -> float:
-        """Buying power net of explicitly reserved funds and open/partial pending buy orders."""
+        """Actual orderable USD cash net of reserved funds and open/partial pending buy orders.
+
+        When `broker_orderable_cash_usd` is provided by the broker domain, order sizing strictly
+        uses it (excluding foreign-currency RP balances managed outside algorithm scope).
+        """
         pending_buy_notional = sum(
             o.remaining_notional_usd
             for o in self.pending_orders
             if o.side.strip().lower() == "buy" and o.status in ("open", "partial")
         )
         reserved = max(float(self.reserved_buying_power_usd), pending_buy_notional)
-        return max(0.0, float(self.buying_power_usd) - reserved)
+        base_cash = (
+            float(self.broker_orderable_cash_usd)
+            if self.broker_orderable_cash_usd is not None
+            else float(self.buying_power_usd)
+        )
+        return max(0.0, base_cash - reserved)
 
 
 @dataclass(slots=True)
@@ -222,6 +235,8 @@ class BacktestConfig:
     fill_at: str = "next_open"  # "next_open" | "close"
     sell_sec_bps: float = 0.0
     flatten_leveraged_eod: bool = True
+    # Informational broker-domain RP yield (% annualized); idle cash stays 0%-yield in strategy return
+    rp_annual_yield_pct: float = 0.0
 
 
 @dataclass(slots=True)
@@ -252,3 +267,6 @@ class BacktestResult:
     max_consecutive_losses: int = 0
     total_spread_cost_usd: float = 0.0
     strategy_attribution: dict[str, float] = field(default_factory=dict)
+    # Separated broker-domain RP interest income & idle cash telemetry (excluded from strategy alpha)
+    rp_interest_income_usd: float = 0.0
+    avg_idle_cash_pct: float = 0.0

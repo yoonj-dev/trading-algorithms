@@ -299,6 +299,8 @@ def run_strategy_backtest(
     equity_curve: list[dict[str, Any]] = []
     daily_returns: list[float] = []
     exposures: list[float] = []
+    idle_cash_pcts: list[float] = []
+    rp_interest_usd = 0.0
     trade_pnls: list[float] = []
     total_commission = 0.0
     total_slippage = 0.0
@@ -338,6 +340,7 @@ def run_strategy_backtest(
         day_quotes = dataset.intraday_quotes.get(d_str, {})
         context = MarketContext(
             fetched_at=f"{d_str}T15:30:00+00:00",
+            execution_mode="backtest",
             vix=dataset.vix_by_date.get(d_str, 18.0),
             live_quotes={s: q.price for s, q in day_quotes.items()},
             live_quote_details=dict(day_quotes),
@@ -508,6 +511,10 @@ def run_strategy_backtest(
 
         eod_equity = cash + eod_holdings
         exposures.append((eod_holdings / eod_equity) * 100.0 if eod_equity > 0 else 0.0)
+        idle_cash_pcts.append((cash / eod_equity) * 100.0 if eod_equity > 0 else 100.0)
+        if cfg.rp_annual_yield_pct > 0.0 and cash > 0.0:
+            # Separate broker-side RP interest calculation (never mixed into algorithm equity)
+            rp_interest_usd += cash * (float(cfg.rp_annual_yield_pct) / 100.0) / 252.0
         if prev_equity > 0:
             daily_returns.append((eod_equity / prev_equity) - 1.0)
         prev_equity = eod_equity
@@ -593,6 +600,8 @@ def run_strategy_backtest(
         max_consecutive_losses=max_consec_losses,
         total_spread_cost_usd=round(total_spread, 2),
         strategy_attribution={strategy.strategy_id: round(total_return_pct, 2)},
+        rp_interest_income_usd=round(rp_interest_usd, 2),
+        avg_idle_cash_pct=round(sum(idle_cash_pcts) / len(idle_cash_pcts), 2) if idle_cash_pcts else 0.0,
     )
 
 

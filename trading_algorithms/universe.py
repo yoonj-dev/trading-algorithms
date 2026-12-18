@@ -196,6 +196,58 @@ def get_underlying_group(symbol: str) -> str:
     return ETF_UNDERLYING_GROUP_MAP.get(sym, sym)
 
 
+# Short-term Treasury ETFs used for optional idle-cash parking (OFF by default; Meritz RP is broker-domain)
+CASH_PARKING_ETFS: frozenset[str] = frozenset({"SGOV", "BIL", "SHV", "USFR", "TFLO"})
+
+
+def is_cash_parking_etf(symbol: str) -> bool:
+    """True for short-term T-bill / cash-equivalent parking ETFs (SGOV, BIL, SHV, etc.)."""
+    return symbol.strip().upper() in CASH_PARKING_ETFS
+
+
+# Effective technology/semiconductor underlying overlap weights (0.0..1.0 before leverage multiplier)
+# Used to measure combined look-through exposure between leveraged ETFs (TQQQ/TECL/SOXL/QLD)
+# and ordinary tech/mega-cap growth equities (NVDA, AAPL, MSFT, AVGO, META, AMZN, GOOGL, etc.).
+UNDERLYING_TECH_OVERLAP_WEIGHTS: dict[str, float] = {
+    # Leveraged ETFs (pre-leverage underlying tech share)
+    "SOXL": 1.00,
+    "TECL": 1.00,
+    "TQQQ": 0.65,
+    "QLD": 0.65,
+    "UPRO": 0.32,
+    "SSO": 0.32,
+    # Unleveraged broad/tech/semi ETFs
+    "SMH": 1.00,
+    "SOXX": 1.00,
+    "XLK": 1.00,
+    "IGV": 1.00,
+    "QQQ": 0.65,
+    "QQQM": 0.65,
+    "SPY": 0.32,
+    "VOO": 0.32,
+    "IVV": 0.32,
+    # Mega-cap tech-adjacent equities outside GICS XLK (XLC / XLY Nasdaq-100 heavyweights)
+    "META": 0.80,
+    "GOOGL": 0.80,
+    "GOOG": 0.80,
+    "AMZN": 0.70,
+    "TSLA": 0.60,
+    "NFLX": 0.50,
+}
+
+
+def get_tech_overlap_weight(symbol: str) -> float:
+    """Return look-through tech/Nasdaq-100 underlying overlap weight in [0.0, 1.0]."""
+    sym = symbol.strip().upper()
+    if is_inverse_etf(sym):
+        return 0.0
+    if sym in UNDERLYING_TECH_OVERLAP_WEIGHTS:
+        return UNDERLYING_TECH_OVERLAP_WEIGHTS[sym]
+    if get_gics_sector(sym) == "XLK" or get_sub_industry(sym) in ("SMH", "IGV"):
+        return 1.0
+    return 0.0
+
+
 def compute_avg_dollar_volume(bars: list[OHLCVBar] | None, lookback: int = 20) -> float | None:
     """Compute average daily dollar volume (close * volume) over trailing bars."""
     if not bars:

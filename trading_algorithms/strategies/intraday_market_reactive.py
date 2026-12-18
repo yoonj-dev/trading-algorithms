@@ -488,7 +488,10 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             return sell_intents
 
         acct = portfolio.account_risk
-        if acct is not None:
+        if acct is None:
+            if is_live_or_paper:
+                return sell_intents
+        else:
             max_dl = float(params.get("max_daily_loss_pct", 2.5))
             max_fail = int(params.get("max_consecutive_failures", 3))
             max_trades = int(params.get("max_daily_trades", 12))
@@ -501,8 +504,8 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             ):
                 return sell_intents
 
-        # P0: In live/paper mode, missing live quotes MUST block all new buys
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        # P0: In live/paper mode, missing/offline live quotes MUST block all new buys
+        if not self.market_data_allows_entry(context):
             return sell_intents
 
         req_ts = bool(params.get("require_quote_timestamp", True)) and effective_strict_live
@@ -903,10 +906,29 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             sess_for_lev.get("session") == "after_market"
             or (lev_mins_left is not None and int(lev_mins_left) <= lev_eod_cutoff)
         )
+        # P0/P1: Block bull leveraged intraday sleeve if any inverse ETF is held OR pending buy,
+        # or if VIX is missing/stale in live/paper mode.
+        from trading_algorithms.universe import is_inverse_etf as _is_inv_etf
+
+        has_inv_exposure = any(
+            float(p.qty) > 0 and _is_inv_etf(s) for s, p in portfolio.positions.items()
+        ) or any(_is_inv_etf(s) for s in pending_buys)
+        vix_for_lev_ok = True
+        if is_live_or_paper and bool(params.get("require_vix_for_leveraged", True)):
+            if context is None or context.vix is None or not math.isfinite(float(context.vix)):
+                vix_for_lev_ok = False
+            elif context.statuses:
+                for fk in ("vix", "indices_summary"):
+                    if fk in context.statuses and not is_feed_fresh(context, fk, max_age_hours=24.0)[0]:
+                        vix_for_lev_ok = False
+                        break
+
         if (
             bool(params.get("enable_leveraged_intraday_sleeve", False))
             and regime.regime == "RISK_ON_TREND"
             and not lev_near_close
+            and not has_inv_exposure
+            and vix_for_lev_ok
             and projected_bp >= min_order_usd
         ):
             max_lev_pct = min(0.15, max(0.0, float(params.get("max_leveraged_exposure_pct", 0.15))))
@@ -959,6 +981,8 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                     # Require underlying sector/sub-industry ETF (e.g., SMH/XLK) to be green
                     underlying = LEVERAGED_INTRADAY_ETFS.get(ls, "XLK")
                     u_chg = regime.sector_changes.get(underlying)
+                    if is_live_or_paper and u_chg is None:
+                        continue
                     if u_chg is not None and u_chg < 0.30:
                         continue
                     lev_candidates.append(

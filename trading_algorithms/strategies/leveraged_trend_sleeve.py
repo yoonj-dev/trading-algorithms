@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from trading_algorithms.data_quality import validate_live_quote
+from trading_algorithms.data_quality import validate_live_quote, validate_vix_and_underlying
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.portfolio_risk import compute_portfolio_risk_snapshot
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
@@ -23,10 +23,11 @@ from trading_algorithms.strategies.base import (
     bars_up_to,
     calc_return_pct,
     calc_sma,
+    completed_daily_bars_up_to,
     record_diagnostic,
     round_us_tick,
 )
-from trading_algorithms.universe import is_inverse_etf, is_leveraged_etf
+from trading_algorithms.universe import get_leverage_factor, is_inverse_etf, is_leveraged_etf
 
 
 class LeveragedTrendSleeveStrategy(BaseStrategy):
@@ -47,7 +48,7 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         "max_leveraged_exposure_pct": 0.15,
         "candidates": [["TQQQ", "QQQ"], ["TECL", "XLK"]],
         "safe_asset": "SGOV",
-        "park_in_safe_asset": True,
+        "park_in_safe_asset": False,
         "fast_sma": 10,
         "med_sma": 20,
         "slow_sma": 50,
@@ -55,9 +56,20 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         "mom_mid_days": 63,
         "vix_max_entry": 25.0,
         "vix_emergency_exit": 30.0,
+        "require_vix_in_live": True,
+        "max_vix_age_hours": 24.0,
+        "max_underlying_bar_gap_days": 5,
+        "use_completed_bars_for_trend": True,
         "hard_stop_pct": 10.0,
         "trailing_stop_pct": 10.0,
+        "overnight_gap_stop_pct": 6.0,
         "switch_hysteresis_pct": 3.0,
+        "est_roundtrip_cost_bps": 30.0,
+        "vol_decay_lookback_days": 20,
+        "rebalance_deadband_pct": 0.02,
+        "enable_target_restoration": True,
+        "restoration_min_trend_score": 5.0,
+        "restoration_vix_max": 22.0,
         "strict_live_quotes": True,
         "require_quote_timestamp": False,
         "max_quote_age_seconds": 180.0,
@@ -104,7 +116,7 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         candidates = self._parse_candidates(params.get("candidates"))
         cand_map = {ls: us for ls, us in candidates}
         safe_asset = str(params.get("safe_asset") or "SGOV").strip().upper()
-        park_safe = bool(params.get("park_in_safe_asset", True))
+        park_safe = bool(params.get("park_in_safe_asset", False))
 
         fast_sma = max(3, int(params.get("fast_sma", 10)))
         med_sma = max(fast_sma + 1, int(params.get("med_sma", 20)))
@@ -114,9 +126,20 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
 
         vix_max = float(params.get("vix_max_entry", 25.0))
         vix_emerg = float(params.get("vix_emergency_exit", 30.0))
-        hard_stop_pct = max(2.0, float(params.get("hard_stop_pct", 12.0)))
-        trail_pct = max(2.0, float(params.get("trailing_stop_pct", 12.0)))
+        req_vix_live = bool(params.get("require_vix_in_live", True))
+        max_vix_age_h = float(params.get("max_vix_age_hours", 24.0))
+        max_u_gap_d = max(1, int(params.get("max_underlying_bar_gap_days", 5)))
+        use_completed_bars = bool(params.get("use_completed_bars_for_trend", True))
+        hard_stop_pct = max(2.0, float(params.get("hard_stop_pct", 10.0)))
+        trail_pct = max(2.0, float(params.get("trailing_stop_pct", 10.0)))
+        overnight_gap_stop_pct = max(2.0, float(params.get("overnight_gap_stop_pct", 6.0)))
         switch_hyst = max(0.0, float(params.get("switch_hysteresis_pct", 3.0)))
+        rt_cost_pct = max(0.0, float(params.get("est_roundtrip_cost_bps", 30.0))) / 100.0
+        vol_lb = max(10, int(params.get("vol_decay_lookback_days", 20)))
+        deadband_pct = max(0.0, float(params.get("rebalance_deadband_pct", 0.02)))
+        enable_restoration = bool(params.get("enable_target_restoration", True))
+        restoration_min_score = float(params.get("restoration_min_trend_score", 5.0))
+        restoration_vix_max = float(params.get("restoration_vix_max", 22.0))
 
         lev_cap = min(0.15, max(0.05, float(params.get("max_leveraged_exposure_pct", 0.15))))
         lev_target = min(lev_cap, max(0.05, float(params.get("leveraged_sleeve_target_pct", lev_cap))))
@@ -134,9 +157,18 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         regime = evaluate_market_regime(as_of, market_data, context)
         raw_vix = float(context.vix) if (context and context.vix is not None) else None
         vix_val = raw_vix if (raw_vix is not None and math.isfinite(raw_vix)) else None
+        # P0: Include both held positions AND open/partial pending buy orders in directional conflict check
         has_inv_held = any(
             math.isfinite(float(p.qty)) and float(p.qty) > 0 and is_inverse_etf(s)
             for s, p in portfolio.positions.items()
+        ) or any(
+            is_inverse_etf(s) for s in (portfolio.pending_buy_symbols or set())
+        ) or any(
+            po.side.strip().lower() == "buy"
+            and po.status in ("open", "partial")
+            and po.remaining_qty > 0
+            and is_inverse_etf(po.symbol)
+            for po in (portfolio.pending_orders or ())
         )
 
         owned_lev = {
@@ -148,19 +180,39 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
             and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         }
 
-        # Evaluate underlying trend + momentum scores
-        vix_ok = vix_val is None or vix_val < vix_max
+        # Exclude incomplete intraday bar for trend judgment when running in live/paper intraday session
+        ms_sess = str((context.market_session or {}).get("session") or "").strip().lower() if context else ""
+        exclude_today_for_trend = bool(
+            use_completed_bars and is_live_or_paper and ms_sess in ("pre_market", "regular", "after_market")
+        )
+
+        # Evaluate underlying trend + momentum scores using completed daily bars
+        vix_ok = (vix_val is not None and vix_val < vix_max) if (is_live_or_paper and req_vix_live) else (vix_val is None or vix_val < vix_max)
         vix_panic = vix_val is not None and vix_val >= vix_emerg
         crisis_halt = regime.regime == "CRISIS_HALT"
 
         trend_ok_by_lev: dict[str, bool] = {}
         scored: list[dict[str, Any]] = []
+        cand_validation_issues: dict[str, list[str]] = {}
         for lsym, usym in candidates:
-            u_bars = [
-                b
-                for b in bars_up_to(market_data.get(usym), as_of)
-                if math.isfinite(b.close) and b.close > 0
-            ]
+            u_bars = completed_daily_bars_up_to(
+                market_data.get(usym), as_of, exclude_today=exclude_today_for_trend
+            )
+            if not u_bars and exclude_today_for_trend:
+                # Fallback only if all bars are prior anyway
+                u_bars = bars_up_to(market_data.get(usym), as_of)
+            val_ok, val_reasons = validate_vix_and_underlying(
+                context,
+                u_bars,
+                as_of,
+                require_vix=bool(is_live_or_paper and req_vix_live),
+                max_vix_age_hours=max_vix_age_h,
+                max_underlying_bar_gap_days=max_u_gap_d,
+            )
+            if not val_ok:
+                cand_validation_issues[lsym] = val_reasons
+                trend_ok_by_lev[lsym] = False
+                continue
             if len(u_bars) < max(slow_sma, mom_m + 1):
                 trend_ok_by_lev[lsym] = False
                 continue
@@ -176,6 +228,21 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
                 trend_ok_by_lev[lsym] = False
                 continue
 
+            # Realized volatility decay estimate: 0.5 * L * (L - 1) * sigma_u^2 (monthly equivalent %)
+            lev_mult = get_leverage_factor(lsym)
+            vol_drag_pct = 0.0
+            if len(u_bars) >= vol_lb + 1 and lev_mult > 1.0:
+                rets = [
+                    (u_bars[i].close / u_bars[i - 1].close) - 1.0
+                    for i in range(len(u_bars) - vol_lb, len(u_bars))
+                    if u_bars[i - 1].close > 0
+                ]
+                if len(rets) >= 5:
+                    mean_r = sum(rets) / float(len(rets))
+                    var_d = sum((r - mean_r) ** 2 for r in rets) / float(len(rets))
+                    # 21-trading-day compounding drag in percentage points
+                    vol_drag_pct = 0.5 * lev_mult * (lev_mult - 1.0) * var_d * 21.0 * 100.0
+
             is_up = (
                 not has_inv_held
                 and not vix_panic
@@ -190,8 +257,10 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
             trend_ok_by_lev[lsym] = is_up
             if is_up:
                 base_sc = float(m1) * 0.5 + float(m2) * 0.5
-                hyst_bonus = switch_hyst if lsym in owned_lev else 0.0
-                total_sc = base_sc + hyst_bonus
+                # Subtract monthly vol decay drag; incumbent gets hysteresis + round-trip cost hurdle
+                net_sc = base_sc - vol_drag_pct
+                hyst_bonus = (switch_hyst + rt_cost_pct) if lsym in owned_lev else 0.0
+                total_sc = net_sc + hyst_bonus
                 if not math.isfinite(total_sc):
                     trend_ok_by_lev[lsym] = False
                     continue
@@ -199,6 +268,7 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
                     "symbol": lsym,
                     "underlying": usym,
                     "raw_score": base_sc,
+                    "vol_drag_pct": round(vol_drag_pct, 3),
                     "score": total_sc,
                     "mom_short": float(m1),
                     "mom_mid": float(m2),
@@ -228,8 +298,8 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         entries_enabled = (
             bool(params.get("enabled", False))
             and self.session_allows_entry(context)
-            and self.account_risk_allows_entry(portfolio)
-            and not (is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)))
+            and self.account_risk_allows_entry(portfolio, context)
+            and self.market_data_allows_entry(context)
         )
 
         buffer_rate = 0.0020
@@ -299,12 +369,19 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
                 cur_mv = pos_qty * px
                 lev_exp = float(risk_snap.leveraged_exposure_usd)
                 lev_exp_finite = math.isfinite(lev_exp)
+                # Real-time overnight gap-down protection
+                prev_c = self._valid_price(metrics.get("prev_close"))
+                open_p = self._valid_price(metrics.get("open_price"))
+                gap_ref = min(open_p, px) if (open_p is not None and px is not None) else (open_p if open_p is not None else px)
+                overnight_gap_pct = (((gap_ref / prev_c) - 1.0) * 100.0) if (prev_c and prev_c > 0 and gap_ref is not None) else None
                 if has_inv_held:
                     reasons.append("opposing_inverse_etf_held")
                 elif vix_panic:
                     reasons.append(f"vix_emergency({vix_val:.1f}>={vix_emerg:.1f})")
                 elif crisis_halt:
                     reasons.append("regime_CRISIS_HALT")
+                elif overnight_gap_pct is not None and overnight_gap_pct <= -overnight_gap_stop_pct:
+                    reasons.append(f"overnight_gap_down({overnight_gap_pct:.1f}%<=-{overnight_gap_stop_pct:.1f}%)")
                 elif px <= hard_sl:
                     reasons.append(f"hard_stop({px:.2f}<={hard_sl:.2f})")
                 elif px <= trail_sl:
@@ -369,16 +446,45 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         if total_equity <= 0 or not math.isfinite(allocated_equity) or allocated_equity <= 0 or projected_bp <= 0:
             return sell_intents
 
-        # Already holding desired target -> hold without churn
+        # Already holding desired target -> apply deadband & target restoration after de-risking
         cur_pos = portfolio.positions.get(desired_target)
+        is_target_lev = is_leveraged_etf(desired_target)
+        is_topup = False
+        existing_target_mv = 0.0
         if cur_pos is not None and math.isfinite(float(cur_pos.qty)) and float(cur_pos.qty) > 0:
-            return sell_intents
+            if not is_target_lev or not enable_restoration or best_lev is None:
+                return sell_intents
+            cur_mv_est = max(0.0, float(cur_pos.market_value_usd))
+            cur_w = cur_mv_est / total_equity if total_equity > 0 else 1.0
+            vix_restore_ok = vix_val is None or vix_val < restoration_vix_max
+            # Only restore if below (target - deadband) AND trend/VIX qualify
+            if cur_w >= max(0.0, lev_target - deadband_pct) or not vix_restore_ok or float(best_lev["raw_score"]) < restoration_min_score:
+                return sell_intents
+            is_topup = True
+            existing_target_mv = cur_mv_est
         if desired_target in exited or self.has_pending_order_for(portfolio, desired_target):
             return sell_intents
 
-        # Do not buy a leveraged ETF if another leveraged ETF is still held (and wasn't exited)
-        is_target_lev = is_leveraged_etf(desired_target)
-        if is_target_lev and any(s != desired_target and s not in exited for s in owned_lev):
+        # Rotation fill-status awareness: do not buy a new leveraged ETF while another leveraged ETF
+        # is still held OR has an open/partial pending sell/buy order awaiting fill confirmation.
+        has_pending_lev_sell = any(
+            is_leveraged_etf(s) and self.has_pending_order_for(portfolio, s, side="sell")
+            for s in owned_lev
+        )
+        if is_target_lev and (
+            any(s != desired_target and s not in exited for s in owned_lev)
+            or has_pending_lev_sell
+        ):
+            record_diagnostic(
+                context,
+                self.strategy_id,
+                {
+                    "status": "rotation_pending_fill",
+                    "desired_target": desired_target,
+                    "sells": len(sell_intents),
+                    "buys": 0,
+                },
+            )
             return sell_intents
 
         detail = context.live_quote_details.get(desired_target) if context else None
@@ -416,7 +522,8 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
             if not math.isfinite(lev_exp):
                 return sell_intents
             rem_lev_usd = max(0.0, total_equity * lev_cap - lev_exp)
-            budget_usd = min(allocated_equity, total_equity * lev_target, rem_lev_usd, projected_bp)
+            target_deficit_usd = max(0.0, total_equity * lev_target - existing_target_mv) if is_topup else total_equity * lev_target
+            budget_usd = min(allocated_equity, target_deficit_usd, rem_lev_usd, projected_bp)
             stop_loss = round_us_tick(px * (1.0 - hard_stop_pct / 100.0))
         else:
             budget_usd = min(allocated_equity, projected_bp)
@@ -437,6 +544,8 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         indicators: dict[str, Any] = {
             "regime": regime.regime,
             "is_leveraged_etf": is_target_lev,
+            "is_cash_parking": not is_target_lev,
+            "is_target_restoration": is_topup,
             "max_leveraged_exposure_pct": lev_cap,
             "leveraged_sleeve_target_pct": lev_target,
             "holding_horizon": self.holding_horizon,
@@ -449,6 +558,7 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
                 "underlying": best_lev["underlying"],
                 "mom_short_pct": round(best_lev["mom_short"], 2),
                 "mom_mid_pct": round(best_lev["mom_mid"], 2),
+                "est_vol_decay_pct": best_lev.get("vol_drag_pct", 0.0),
             })
             rationale = (
                 f"LevTrend buy {desired_target} (underlying={best_lev['underlying']}, "

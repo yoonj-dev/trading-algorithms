@@ -130,9 +130,9 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries:
+        if not self.account_risk_allows_entry(portfolio, context) or not regime.allow_new_entries:
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             return sell_intents
 
         allocated_equity = self.strategy_allocated_equity(portfolio)
@@ -203,16 +203,29 @@ class VolatilityContractionBreakoutStrategy(BaseStrategy):
             if px <= pivot_high:
                 continue
 
-            # Volume dry-up in base + breakout volume surge
-            base_vols = [b.volume for b in base_bars if b.volume > 0]
-            last_vol = bars[-1].volume
-            vol_ratio = 1.5
-            if base_vols and last_vol > 0:
-                avg_base_vol = sum(base_vols) / float(len(base_vols))
-                vol_ratio = last_vol / avg_base_vol if avg_base_vol > 0 else 1.0
-                if vol_ratio < min_bo_vol:
-                    exclusions.append({"symbol": sym, "reason": f"WEAK_BREAKOUT_VOL:{vol_ratio:.2f}x"})
-                    continue
+            # Volume dry-up in base + breakout volume surge (P0: no fabricated 1.5x fallback when volume missing)
+            base_vols = [b.volume for b in base_bars if math.isfinite(b.volume) and b.volume > 0]
+            last_vol = bars[-1].volume if (math.isfinite(bars[-1].volume) and bars[-1].volume > 0) else 0.0
+            if last_vol <= 0 and context is not None and sym in context.live_quote_details:
+                q_det = context.live_quote_details[sym]
+                if (
+                    q_det.volume is not None
+                    and math.isfinite(q_det.volume)
+                    and q_det.volume > 0
+                    and str(q_det.volume_scope or "consolidated").strip().lower() != "partial_exchange"
+                ):
+                    last_vol = float(q_det.volume)
+            if not base_vols or last_vol <= 0:
+                exclusions.append({"symbol": sym, "reason": "MISSING_VOLUME_DATA"})
+                continue
+            avg_base_vol = sum(base_vols) / float(len(base_vols))
+            if avg_base_vol <= 0:
+                exclusions.append({"symbol": sym, "reason": "MISSING_VOLUME_DATA"})
+                continue
+            vol_ratio = last_vol / avg_base_vol
+            if vol_ratio < min_bo_vol:
+                exclusions.append({"symbol": sym, "reason": f"WEAK_BREAKOUT_VOL:{vol_ratio:.2f}x"})
+                continue
 
             rs20 = (calc_return_pct(bars, 20) or 0.0) - spy_ret20
             if rs20 < min_rs20:

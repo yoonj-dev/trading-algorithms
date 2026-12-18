@@ -250,19 +250,28 @@ class BearMarketTacticalStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio):
+        if not self.account_risk_allows_entry(portfolio, context):
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             return sell_intents
         if len(bear_signals) < min_bear_sigs or sharp_bounce or not structural_bear_ok:
             record_diagnostic(context, self.strategy_id, {"status": "insufficient_bear_confirmation_or_bounce", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
             return sell_intents
 
-        # Block if opposing bull leveraged ETF is currently held
-        if any(
+        # Block if opposing bull leveraged ETF is currently held OR has an open/partial pending buy order
+        has_bull_held_or_pending = any(
             math.isfinite(float(p.qty)) and float(p.qty) > 0 and is_bull_leveraged_etf(s)
             for s, p in portfolio.positions.items()
-        ):
+        ) or any(
+            is_bull_leveraged_etf(s) for s in (portfolio.pending_buy_symbols or set())
+        ) or any(
+            po.side.strip().lower() == "buy"
+            and po.status in ("open", "partial")
+            and po.remaining_qty > 0
+            and is_bull_leveraged_etf(po.symbol)
+            for po in (portfolio.pending_orders or ())
+        )
+        if has_bull_held_or_pending:
             record_diagnostic(context, self.strategy_id, {"status": "blocked_opposing_bull_leveraged_held", "bear_signals": bear_signals, "sells": len(sell_intents), "buys": 0})
             return sell_intents
 

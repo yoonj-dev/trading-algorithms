@@ -99,6 +99,9 @@ def run_event_intraday_backtest(
     cur_loss_streak = 0
     max_loss_streak = 0
     exposure_samples: list[float] = []
+    idle_cash_samples: list[float] = []
+    rp_interest_usd = 0.0
+    prev_rp_date: str | None = None
     regime_history: list[dict[str, Any]] = []
     attribution: dict[str, float] = {}
 
@@ -234,6 +237,10 @@ def run_event_intraday_backtest(
 
         equity = cash + holdings_val
         exposure_samples.append((holdings_val / equity) * 100.0 if equity > 0 else 0.0)
+        idle_cash_samples.append((cash / equity) * 100.0 if equity > 0 else 100.0)
+        if cfg.rp_annual_yield_pct > 0.0 and cash > 0.0 and as_of_date != prev_rp_date:
+            rp_interest_usd += cash * (float(cfg.rp_annual_yield_pct) / 100.0) / 252.0
+            prev_rp_date = as_of_date
         equity_curve.append({"timestamp": ts, "date": as_of_date, "equity_usd": round(equity, 2)})
 
         # 3) Generate signals at bar t close (to be executed on bar t+1)
@@ -311,4 +318,6 @@ def run_event_intraday_backtest(
         max_consecutive_losses=max_loss_streak,
         total_spread_cost_usd=round(total_spread, 2),
         strategy_attribution={k: round(v, 2) for k, v in attribution.items()},
+        rp_interest_income_usd=round(rp_interest_usd, 2),
+        avg_idle_cash_pct=round(sum(idle_cash_samples) / len(idle_cash_samples), 2) if idle_cash_samples else 0.0,
     )
