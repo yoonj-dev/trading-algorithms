@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from trading_algorithms.data_quality import parse_iso_utc, validate_live_quote
+from trading_algorithms.data_quality import is_point_in_time_available, parse_iso_utc, validate_live_quote
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import (
@@ -158,9 +158,9 @@ class EventDrivenMomentumStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries:
+        if not self.account_risk_allows_entry(portfolio, context) or not regime.allow_new_entries:
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             return sell_intents
 
         news_events = (context.news_events if context else []) or []
@@ -210,11 +210,25 @@ class EventDrivenMomentumStrategy(BaseStrategy):
                 exclusions.append({"symbol": sym, "reason": "ALREADY_PRICED_IN"})
                 continue
 
-            pub_dt = parse_iso_utc(ev.get("published_at"))
-            if pub_dt is not None and now_dt is not None:
-                age_h = (now_dt - pub_dt).total_seconds() / 3600.0
-                if age_h < -0.05 or age_h > max_age_h:
-                    exclusions.append({"symbol": sym, "reason": f"STALE_OR_FUTURE_NEWS:{age_h:.1f}h"})
+            # Strict point-in-time availability gating (blocks future or un-timestamped news in live/paper)
+            avail_raw = ev.get("available_at") or ev.get("published_at")
+            pub_raw = ev.get("published_at")
+            pit_ok, pit_reason = is_point_in_time_available(
+                as_of=as_of,
+                available_at=avail_raw,
+                event_date=ev.get("date") or (str(pub_raw)[:10] if pub_raw else None),
+                now_utc=now_dt,
+                max_age_hours=max_age_h,
+                require_timestamp=is_live_or_paper,
+            )
+            if not pit_ok:
+                exclusions.append({"symbol": sym, "reason": f"STALE_OR_FUTURE_NEWS:{pit_reason}"})
+                continue
+            # Also check published_at separately if available_at was later
+            if pub_raw and avail_raw and pub_raw != avail_raw:
+                pub_dt = parse_iso_utc(pub_raw)
+                if pub_dt is not None and now_dt is not None and (now_dt - pub_dt).total_seconds() < -60.0:
+                    exclusions.append({"symbol": sym, "reason": "FUTURE_PUBLISHED_AT_LOOKAHEAD"})
                     continue
 
             importance = float(ev.get("importance") or 0.0)

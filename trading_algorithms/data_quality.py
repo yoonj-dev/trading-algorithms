@@ -233,6 +233,15 @@ def evaluate_why_catalyst(
     if entry.get("is_fresh") is False or (age_h is not None and age_h > max_age_hours):
         return empty
 
+    # Point-in-time look-ahead check for why-stock catalyst timestamp
+    ref_now = parse_iso_utc(context.fetched_at) if context.fetched_at else None
+    for ts_key in ("available_at", "published_at", "as_of"):
+        ev_ts = parse_iso_utc(entry.get(ts_key))
+        if ev_ts is not None and ref_now is not None:
+            delta_s = (ref_now - ev_ts).total_seconds()
+            if delta_s < -60.0 or (delta_s / 3600.0) > max_age_hours:
+                return empty
+
     status = str(entry.get("status") or "no_clear_catalyst").strip().lower()
     confidence = str(entry.get("confidence") or "low").strip().lower()
     direction = str(entry.get("catalyst_direction") or "neutral").strip().lower()
@@ -319,3 +328,108 @@ def effective_quant_pick_score(
         return True, max(score, min_quant_score)
 
     return False, score
+
+
+def is_point_in_time_available(
+    *,
+    as_of: str,
+    available_at: str | None = None,
+    event_date: str | None = None,
+    now_utc: dt.datetime | str | None = None,
+    announcement_session: str | None = None,
+    market_session: dict[str, Any] | None = None,
+    max_age_hours: float | None = None,
+    max_age_days: int | None = None,
+    require_timestamp: bool = False,
+    max_future_skew_seconds: float = 60.0,
+) -> tuple[bool, str]:
+    """Gate earnings, news, or event records strictly on point-in-time availability timestamps.
+
+    Prevents look-ahead bias by rejecting:
+      - Future availability/publication timestamps (`available_ts > ref_now`).
+      - After-market (`amc`/`after_market`) announcements on the same calendar day during
+        pre-market or regular trading hours.
+      - Missing timestamps when `require_timestamp=True`.
+    """
+    ref_now = parse_iso_utc(now_utc) if isinstance(now_utc, str) else now_utc
+    if ref_now is None and as_of and ("T" in as_of or " " in as_of):
+        ref_now = parse_iso_utc(as_of)
+    if ref_now is not None and ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+
+    avail_ts = parse_iso_utc(available_at)
+    if avail_ts is not None:
+        if ref_now is not None:
+            delta_s = (ref_now - avail_ts).total_seconds()
+            if delta_s < -abs(max_future_skew_seconds):
+                return False, f"FUTURE_TIMESTAMP_LOOKAHEAD:{delta_s:.0f}s"
+            if max_age_hours is not None and (delta_s / 3600.0) > max_age_hours:
+                return False, f"STALE_EVENT_TIMESTAMP:{delta_s / 3600.0:.1f}h>{max_age_hours:.1f}h"
+        elif as_of:
+            ev_d = avail_ts.date().isoformat()
+            if ev_d > as_of[:10]:
+                return False, f"FUTURE_DATE_LOOKAHEAD:{ev_d}>{as_of[:10]}"
+    elif require_timestamp:
+        return False, "MISSING_AVAILABILITY_TIMESTAMP"
+
+    ev_date_str = str(event_date or "").strip()[:10]
+    cur_date_str = str(as_of or "").strip()[:10]
+    if ev_date_str and cur_date_str:
+        if len(ev_date_str) < 10 or ev_date_str > cur_date_str:
+            return False, f"FUTURE_DATE_LOOKAHEAD:{ev_date_str}>{cur_date_str}"
+        ann_sess = str(announcement_session or "").strip().lower()
+        cur_sess = str((market_session or {}).get("session") or "").strip().lower()
+        if ev_date_str == cur_date_str and ann_sess in ("amc", "after_market", "post_market", "after_hours"):
+            if cur_sess in ("pre_market", "regular"):
+                return False, "AMC_NOT_YET_ANNOUNCED_IN_SESSION"
+        if max_age_days is not None:
+            try:
+                delta_days = (dt.date.fromisoformat(cur_date_str) - dt.date.fromisoformat(ev_date_str)).days
+            except ValueError:
+                return False, "INVALID_EVENT_DATE"
+            if delta_days < 0 or delta_days > max_age_days:
+                return False, f"EVENT_OUT_OF_WINDOW:{delta_days}d"
+    elif avail_ts is None:
+        return False, "MISSING_EVENT_DATE_AND_TIMESTAMP"
+
+    return True, "ok"
+
+
+def validate_vix_and_underlying(
+    context: MarketContext | None,
+    underlying_bars: list[Any] | None,
+    as_of: str,
+    *,
+    require_vix: bool = False,
+    max_vix_age_hours: float = 24.0,
+    max_underlying_bar_gap_days: int = 5,
+) -> tuple[bool, list[str]]:
+    """Validate VIX availability/freshness and underlying index bar recency for leveraged ETFs."""
+    reasons: list[str] = []
+    vix_val = _finite_float(context.vix) if context is not None else None
+
+    if context is not None and context.statuses:
+        for feed_key in ("vix", "indices_summary"):
+            if feed_key in context.statuses:
+                ok_f, f_reason = is_feed_fresh(context, feed_key, max_age_hours=max_vix_age_hours)
+                if not ok_f:
+                    reasons.append(f"VIX_FEED_INVALID:{f_reason}")
+                    break
+
+    if require_vix and (vix_val is None or vix_val <= 0.0):
+        reasons.append("VIX_MISSING_OR_INVALID")
+
+    if not underlying_bars:
+        reasons.append("UNDERLYING_BARS_MISSING")
+    else:
+        last_date = str(getattr(underlying_bars[-1], "date", "") or "")[:10]
+        cur_date = str(as_of or "")[:10]
+        if last_date and cur_date:
+            try:
+                gap = (dt.date.fromisoformat(cur_date) - dt.date.fromisoformat(last_date)).days
+                if gap > max_underlying_bar_gap_days:
+                    reasons.append(f"UNDERLYING_BARS_STALE:{gap}d>{max_underlying_bar_gap_days}d")
+            except ValueError:
+                reasons.append("UNDERLYING_BAR_DATE_INVALID")
+
+    return len(reasons) == 0, reasons

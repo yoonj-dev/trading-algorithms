@@ -97,17 +97,57 @@ def deep_merge_params(base: dict[str, Any], overrides: dict[str, Any] | None) ->
 
 
 def bars_up_to(bars: list[OHLCVBar] | None, as_of: str) -> list[OHLCVBar]:
-    """Filter bars to date <= as_of (YYYY-MM-DD) and ensure ascending chronological order."""
+    """Filter bars to point-in-time availability <= as_of and ensure ascending chronological order.
+
+    Supports both date-only (`YYYY-MM-DD`) and ISO-8601 timestamped bars / `available_at` fields
+    so intraday bars or future-timestamped records never leak ahead of `as_of`.
+    """
     if not bars:
         return []
-    cutoff = as_of[:10]
-    filtered = [b for b in bars if b.date[:10] <= cutoff and math.isfinite(b.close) and b.close > 0]
+    from trading_algorithms.data_quality import parse_iso_utc
+
+    cutoff_date = as_of[:10]
+    as_of_has_time = ("T" in as_of or " " in as_of) and len(as_of.strip()) > 10
+    as_of_ts = parse_iso_utc(as_of) if as_of_has_time else None
+
+    filtered: list[OHLCVBar] = []
+    for b in bars:
+        if not (math.isfinite(b.close) and b.close > 0):
+            continue
+        if b.date[:10] > cutoff_date:
+            continue
+        if as_of_ts is not None:
+            avail_raw = getattr(b, "available_at", None)
+            if avail_raw:
+                avail_ts = parse_iso_utc(avail_raw)
+                if avail_ts is not None and avail_ts > as_of_ts:
+                    continue
+            if ("T" in b.date or " " in b.date) and len(b.date.strip()) > 10:
+                bar_ts = parse_iso_utc(b.date)
+                if bar_ts is not None and bar_ts > as_of_ts:
+                    continue
+        filtered.append(b)
+
     if len(filtered) >= 2:
         for i in range(1, len(filtered)):
             if filtered[i].date < filtered[i - 1].date:
                 filtered.sort(key=lambda b: b.date)
                 break
     return filtered
+
+
+def completed_daily_bars_up_to(
+    bars: list[OHLCVBar] | None,
+    as_of: str,
+    *,
+    exclude_today: bool = False,
+) -> list[OHLCVBar]:
+    """Return completed daily bars up to `as_of` (strictly `< as_of[:10]` when `exclude_today=True`)."""
+    all_valid = bars_up_to(bars, as_of)
+    if not exclude_today:
+        return all_valid
+    cutoff = as_of[:10]
+    return [b for b in all_valid if b.date[:10] < cutoff]
 
 
 def calc_sma(bars: list[OHLCVBar], period: int) -> float | None:
@@ -373,11 +413,22 @@ class BaseStrategy(ABC):
         """
         return portfolio.effective_available_buying_power_usd()
 
-    def account_risk_allows_entry(self, portfolio: PortfolioState) -> bool:
-        """Unified account-level risk gate for new BUY entries (exits remain permitted)."""
+    def account_risk_allows_entry(
+        self,
+        portfolio: PortfolioState,
+        context: MarketContext | None = None,
+    ) -> bool:
+        """Unified account-level risk gate for new BUY entries (exits remain permitted).
+
+        In `live` / `paper` execution modes, missing `account_risk` state fails closed (blocks entries).
+        """
+        exec_mode = str(getattr(context, "execution_mode", "") or "").strip().lower()
+        is_live_or_paper = exec_mode in ("live", "paper") or str(
+            getattr(portfolio, "source", "") or ""
+        ).strip().lower() in ("live", "paper", "meritz", "broker")
         acct = portfolio.account_risk
         if acct is None:
-            return True
+            return not is_live_or_paper
         if acct.kill_switch_active:
             return False
         max_dl = abs(float(self.params.get("max_daily_loss_pct", 2.5)))
@@ -393,21 +444,46 @@ class BaseStrategy(ABC):
         return True
 
     def session_allows_entry(self, context: MarketContext | None) -> bool:
-        """Unified trading session check for new BUY entries in live/paper modes (exits remain allowed)."""
-        if context is None or not isinstance(context.market_session, dict) or not context.market_session:
+        """Unified trading session check for new BUY entries in live/paper modes (exits remain allowed).
+
+        In `live` / `paper` modes, missing or empty `market_session` fails closed (blocks new entries).
+        """
+        if context is None:
             return True
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
         if exec_mode not in ("live", "paper"):
             return True
         ms = context.market_session
+        if not isinstance(ms, dict) or not ms:
+            return False
         session = str(ms.get("session") or "").strip().lower()
-        if session == "closed":
+        if not session or session == "closed":
             return False
         if ms.get("is_open_extended") is False and ms.get("is_open_regular") is False:
             return False
         allow_ext_entries = bool(self.params.get("allow_extended_entries", True))
         if not allow_ext_entries and session in ("pre_market", "after_hours", "after_market", "day_market"):
             return False
+        return True
+
+    @staticmethod
+    def market_data_allows_entry(context: MarketContext | None) -> bool:
+        """Fail-closed market data availability/freshness check for new BUY entries in live/paper modes."""
+        if context is None:
+            return True
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        if exec_mode not in ("live", "paper"):
+            return True
+        if not (context.live_quotes or context.live_quote_details):
+            return False
+        if context.statuses:
+            from trading_algorithms.data_quality import is_feed_fresh
+
+            for key in ("market_data", "live_quotes"):
+                if key in context.statuses:
+                    ok, _reason = is_feed_fresh(context, key, max_age_hours=1.0)
+                    if not ok:
+                        return False
         return True
 
     @staticmethod

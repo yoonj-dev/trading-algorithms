@@ -212,9 +212,9 @@ class TargetRebalanceStrategy(BaseStrategy):
         # 2) Buys second (blocked if disabled, risk-halted, session closed, or missing live quotes in live/paper)
         if not bool(params.get("enabled", True)):
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not self.session_allows_entry(context):
+        if not self.account_risk_allows_entry(portfolio, context) or not self.session_allows_entry(context):
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             return sell_intents
 
         for item in sorted(buy_candidates, key=lambda x: x["drift_pct"]):

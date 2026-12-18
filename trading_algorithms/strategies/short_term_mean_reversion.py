@@ -152,10 +152,10 @@ class ShortTermMeanReversionStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled_or_session_closed", "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or regime.regime == "CRISIS_HALT":
+        if not self.account_risk_allows_entry(portfolio, context) or regime.regime == "CRISIS_HALT":
             record_diagnostic(context, self.strategy_id, {"status": "blocked_by_risk_or_crisis", "regime": regime.regime, "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "blocked_missing_live_quotes", "sells": len(sell_intents), "buys": 0})
             return sell_intents
 

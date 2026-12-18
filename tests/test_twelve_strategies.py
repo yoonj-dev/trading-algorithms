@@ -6,6 +6,7 @@ import datetime as dt
 import pytest
 
 from trading_algorithms import (
+    AccountRiskState,
     BearMarketTacticalStrategy,
     EarningsSurpriseMomentumStrategy,
     EventDrivenMomentumStrategy,
@@ -132,12 +133,21 @@ class TestPhase1AggressiveStrategies:
         assert len(buys_flat) == 1 and buys_flat[0].symbol == "AAPL"
 
         # Stale/halted live quote in live mode must record exclusion without AttributeError on QuoteValidationResult
+        pf_flat_live = PortfolioState(
+            as_of=as_of,
+            cash_usd=10000.0,
+            buying_power_usd=10000.0,
+            holdings_value_usd=0.0,
+            total_equity_usd=10000.0,
+            account_risk=AccountRiskState(),
+        )
         ctx_bad = MarketContext(
             fetched_at=f"{as_of}T15:00:00Z",
             execution_mode="live",
+            market_session={"session": "regular", "is_open": True, "minutes_to_regular_close": 180},
             live_quote_details={"AAPL": LiveQuote("AAPL", 102.5, halted=True, as_of=f"{as_of}T15:00:00Z")},
         )
-        assert strat.generate_signals(as_of, {"AAPL": bars, "SPY": spy}, pf_flat, context=ctx_bad) == []
+        assert strat.generate_signals(as_of, {"AAPL": bars, "SPY": spy}, pf_flat_live, context=ctx_bad) == []
         assert any("INVALID_QUOTE" in e["reason"] for e in ctx_bad.strategy_diagnostics["short_term_mean_reversion"]["exclusions"])
 
     def test_orb_breakout_entry_and_eod_flatten(self) -> None:

@@ -233,11 +233,18 @@ def test_leveraged_trend_sleeve_entry_trim_and_r3_safety() -> None:
     assert len(trims) == 1 and trims[0].qty < qty_over
     assert (qty_over - trims[0].qty) * tqqq_px <= 1410.0
 
-    # 3) Downtrend parks in BIL safe asset; inverse ETF held blocks leveraged entry
+    # 3) Downtrend holds USD cash by default (park_in_safe_asset=False); optional parking buys BIL when enabled
     qqq_dn = _trend_bars(500.0, n=80, step=-1.0)
     xlk_dn = _trend_bars(220.0, n=80, step=-0.5)
     md_dn = {**md, "QQQ": qqq_dn, "SPY": qqq_dn, "XLK": xlk_dn}
-    park_buys = [it for it in strat.generate_signals(as_of, md_dn, pf) if it.side == "buy"]
+    default_dn_buys = [it for it in strat.generate_signals(as_of, md_dn, pf) if it.side == "buy"]
+    assert default_dn_buys == []  # Default OFF holds USD cash instead of BIL
+
+    strat_park = LeveragedTrendSleeveStrategy(params={
+        **strat.params,
+        "park_in_safe_asset": True,
+    })
+    park_buys = [it for it in strat_park.generate_signals(as_of, md_dn, pf) if it.side == "buy"]
     assert len(park_buys) == 1 and park_buys[0].symbol == "BIL"
 
     # 4) Live config schema validation passes for recommended M2 stance=100 mix

@@ -27,7 +27,7 @@ class ETFDualMomentumStrategy(BaseStrategy):
     default_params: dict[str, Any] = {
         "universe": ["SPY", "QQQ", "XLK", "SMH", "XLF", "XLI", "XLV", "XLE", "XLP", "XLU", "GLD"],
         "safe_asset": "SGOV",
-        "park_in_safe_asset": True,
+        "park_in_safe_asset": False,
         "top_n": 3,
         "eval_frequency": "monthly",
         "momentum_weights": {"63": 0.34, "126": 0.33, "252": 0.33},
@@ -342,8 +342,8 @@ class ETFDualMomentumStrategy(BaseStrategy):
         if not math.isfinite(allocated_equity) or allocated_equity <= 0:
             return []
 
-        # Resolve safe asset (primary SGOV -> fallback TLT if SGOV bars absent)
-        park_safe = bool(params.get("park_in_safe_asset", True))
+        # Resolve safe asset (OPTIONAL, OFF by default: Meritz foreign-currency RP is broker-domain)
+        park_safe = bool(params.get("park_in_safe_asset", False))
         resolved_safe: str | None = None
         if park_safe:
             for cand in (safe_asset, "TLT"):
@@ -642,9 +642,9 @@ class ETFDualMomentumStrategy(BaseStrategy):
         # 2) Buys second (blocked if disabled, emergency-only, risk-halted, or session closed)
         if emergency_only or not bool(params.get("enabled", True)):
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not self.session_allows_entry(context):
+        if not self.account_risk_allows_entry(portfolio, context) or not self.session_allows_entry(context):
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             return sell_intents
 
         buy_candidates = sorted(
@@ -705,6 +705,8 @@ class ETFDualMomentumStrategy(BaseStrategy):
                 "vix": vix_val,
                 "etf_api_fresh": etf_api_fresh,
                 "underlying_group": get_underlying_group(sym),
+                "is_cash_parking": bool(sym == resolved_safe and sym not in effective_universe),
+                "is_investment_selection": bool(sym in effective_universe),
             }
             if info:
                 indicators.update(

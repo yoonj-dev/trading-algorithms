@@ -9,10 +9,14 @@ from typing import Any
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.strategies.base import BaseStrategy, bars_up_to
 from trading_algorithms.universe import (
+    ETF_UNDERLYING_GROUP_MAP,
     get_gics_sector,
     get_leverage_factor,
     get_sub_industry,
+    get_tech_overlap_weight,
+    get_underlying_group,
     is_bull_leveraged_etf,
+    is_cash_parking_etf,
     is_inverse_etf,
     is_leveraged_etf,
 )
@@ -132,6 +136,9 @@ class PortfolioRiskSnapshot:
     sub_industry_exposure_usd: dict[str, float] = field(default_factory=dict)
     strategy_exposure_usd: dict[str, float] = field(default_factory=dict)
     strategy_open_risk_usd: dict[str, float] = field(default_factory=dict)
+    tech_overlap_effective_usd: float = 0.0
+    tech_overlap_effective_pct: float = 0.0
+    underlying_overlap_exposure_usd: dict[str, float] = field(default_factory=dict)
 
 
 def compute_portfolio_risk_snapshot(
@@ -139,7 +146,8 @@ def compute_portfolio_risk_snapshot(
     *,
     default_stop_pct: float = 3.5,
 ) -> PortfolioRiskSnapshot:
-    """Compute account-wide open stop-loss risk and leverage-adjusted sector/sub-industry/strategy exposures.
+    """Compute account-wide open stop-loss risk, leverage-adjusted sector/sub-industry/strategy exposures,
+    and look-through underlying tech overlap between leveraged ETFs and ordinary tech equities.
 
     Includes both held positions and open/partial pending buy orders.
     """
@@ -148,10 +156,12 @@ def compute_portfolio_risk_snapshot(
     effective = 0.0
     open_risk = 0.0
     lev_usd = 0.0
+    tech_overlap_usd = 0.0
     sector_map: dict[str, float] = {}
     sub_map: dict[str, float] = {}
     strat_exp: dict[str, float] = {}
     strat_risk: dict[str, float] = {}
+    underlying_map: dict[str, float] = {}
 
     for sym, pos in portfolio.positions.items():
         if float(pos.qty) <= 0:
@@ -163,6 +173,12 @@ def compute_portfolio_risk_snapshot(
         effective += eff_mv
         if is_leveraged_etf(sym):
             lev_usd += mv
+        tech_w = get_tech_overlap_weight(sym)
+        if tech_w > 0.0:
+            tech_overlap_usd += eff_mv * tech_w
+        u_grp = get_underlying_group(sym)
+        if u_grp and u_grp in set(ETF_UNDERLYING_GROUP_MAP.values()):
+            underlying_map[u_grp] = underlying_map.get(u_grp, 0.0) + eff_mv
 
         sec = get_gics_sector(sym)
         if sec:
@@ -176,7 +192,7 @@ def compute_portfolio_risk_snapshot(
         if stop_px is not None and stop_px > 0 and ref_px > stop_px:
             pos_risk = float(pos.qty) * (ref_px - float(stop_px))
         elif ref_px > 0:
-            eff_def_stop = 0.0 if sym in ("SGOV", "BIL", "SHV") else default_stop_pct
+            eff_def_stop = 0.0 if is_cash_parking_etf(sym) else default_stop_pct
             pos_risk = mv * (eff_def_stop / 100.0) * lev
         else:
             pos_risk = 0.0
@@ -200,6 +216,12 @@ def compute_portfolio_risk_snapshot(
         effective += eff_val
         if is_leveraged_etf(sym):
             lev_usd += rem_val
+        tech_w = get_tech_overlap_weight(sym)
+        if tech_w > 0.0:
+            tech_overlap_usd += eff_val * tech_w
+        u_grp = get_underlying_group(sym)
+        if u_grp and u_grp in set(ETF_UNDERLYING_GROUP_MAP.values()):
+            underlying_map[u_grp] = underlying_map.get(u_grp, 0.0) + eff_val
 
         sec = get_gics_sector(sym)
         if sec:
@@ -211,7 +233,7 @@ def compute_portfolio_risk_snapshot(
         if order.stop_loss is not None and order.stop_loss > 0 and order.limit_price > order.stop_loss:
             ord_risk = rem_qty * (order.limit_price - order.stop_loss)
         else:
-            eff_def_stop = 0.0 if sym in ("SGOV", "BIL", "SHV") else default_stop_pct
+            eff_def_stop = 0.0 if is_cash_parking_etf(sym) else default_stop_pct
             ord_risk = rem_val * (eff_def_stop / 100.0) * lev
         open_risk += ord_risk
 
@@ -221,6 +243,7 @@ def compute_portfolio_risk_snapshot(
 
     open_risk_pct = (open_risk / equity) * 100.0 if equity > 0 else 0.0
     lev_pct = (lev_usd / equity) * 100.0 if equity > 0 else 0.0
+    tech_overlap_pct = (tech_overlap_usd / equity) * 100.0 if equity > 0 else 0.0
     return PortfolioRiskSnapshot(
         total_equity_usd=equity,
         gross_exposure_usd=round(gross, 4),
@@ -233,6 +256,9 @@ def compute_portfolio_risk_snapshot(
         sub_industry_exposure_usd={k: round(v, 4) for k, v in sub_map.items()},
         strategy_exposure_usd={k: round(v, 4) for k, v in strat_exp.items()},
         strategy_open_risk_usd={k: round(v, 4) for k, v in strat_risk.items()},
+        tech_overlap_effective_usd=round(tech_overlap_usd, 4),
+        tech_overlap_effective_pct=round(tech_overlap_pct, 4),
+        underlying_overlap_exposure_usd={k: round(v, 4) for k, v in underlying_map.items()},
     )
 
 
@@ -243,6 +269,10 @@ class StrategySlot:
     priority: int = 10
     capital_allocation_pct: float = 1.0
     risk_budget_pct: float | None = None  # optional per-strategy open stop-loss risk cap (% of account equity)
+    expected_sharpe: float | None = None
+    performance_score: float | None = None  # normalized [0..1] optional historical quality weight
+    regime_suitability: dict[str, float] | None = None  # optional per-strategy regime multiplier override
+    regime_pre_applied: bool = False  # True if auto-allocation already factored regime suitability
 
 
 @dataclass(slots=True)
@@ -279,6 +309,11 @@ class PortfolioCoordinator:
         correlation_lookback_days: int = 30,
         apply_regime_suitability: bool = False,
         exempt_leveraged_from_sector_caps: bool = True,
+        max_single_position_pct: float | None = None,
+        max_tech_overlap_effective_pct: float | None = None,
+        allow_cash_parking_etfs: bool = False,
+        allocation_scoring_mode: str = "priority",
+        prevent_same_underlying_group_buys: bool = True,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
@@ -293,6 +328,15 @@ class PortfolioCoordinator:
         self.correlation_lookback_days = max(10, int(correlation_lookback_days))
         self.apply_regime_suitability = bool(apply_regime_suitability)
         self.exempt_leveraged_from_sector_caps = bool(exempt_leveraged_from_sector_caps)
+        self.max_single_position_pct = (
+            float(max_single_position_pct) if max_single_position_pct is not None else None
+        )
+        self.max_tech_overlap_effective_pct = (
+            float(max_tech_overlap_effective_pct) if max_tech_overlap_effective_pct is not None else None
+        )
+        self.allow_cash_parking_etfs = bool(allow_cash_parking_etfs)
+        self.allocation_scoring_mode = str(allocation_scoring_mode or "priority").strip().lower()
+        self.prevent_same_underlying_group_buys = bool(prevent_same_underlying_group_buys)
 
     def coordinate_with_report(
         self,
@@ -370,39 +414,143 @@ class PortfolioCoordinator:
                 else:
                     raw_buys.append((slot, intent))
 
-        # Pass 2: accept risk-reducing SELLs first (deduplicate same-symbol sells by priority)
+        # Pass 2: accept risk-reducing SELLs first (re-validate ownership, open pending sells & dedup)
+        exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
+        is_live_or_paper = exec_mode in ("live", "paper")
+        pending_sell_syms = {s.strip().upper() for s in (portfolio.pending_sell_symbols or set())}
+        pending_buy_syms = {s.strip().upper() for s in (portfolio.pending_buy_symbols or set())}
+        pending_buy_owner: dict[str, str] = {}
+        for po in portfolio.pending_orders or ():
+            if po.status in ("open", "partial") and po.remaining_qty > 0:
+                psym = po.symbol.strip().upper()
+                if po.side.strip().lower() == "sell":
+                    pending_sell_syms.add(psym)
+                elif po.side.strip().lower() == "buy":
+                    pending_buy_syms.add(psym)
+                    if po.owner_strategy_id:
+                        pending_buy_owner[psym] = str(po.owner_strategy_id).strip()
+
         sold_symbols: set[str] = set()
         for slot, intent in raw_sells:
             sym = intent.symbol.strip().upper()
+            sid = intent.strategy_id
             if sym in sold_symbols:
                 report.conflicts_resolved.append(
-                    {"symbol": sym, "strategy_id": intent.strategy_id, "side": "sell", "reason": "DUPLICATE_SELL"}
+                    {"symbol": sym, "strategy_id": sid, "side": "sell", "reason": "DUPLICATE_SELL"}
                 )
                 continue
+            if sym in pending_sell_syms:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "PENDING_SELL_EXISTS"})
+                continue
+            held_pos = portfolio.positions.get(sym)
+            if held_pos is not None:
+                owner_id = str(held_pos.owner_strategy_id or "").strip()
+                if owner_id and owner_id != sid:
+                    report.conflicts_resolved.append(
+                        {"symbol": sym, "strategy_id": sid, "side": "sell", "reason": f"SELL_OWNERSHIP_VIOLATION:{owner_id}"}
+                    )
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SELL_OWNERSHIP_VIOLATION"})
+                    continue
+                if is_live_or_paper and not owner_id:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SELL_UNKNOWN_OWNER_IN_LIVE"})
+                    continue
             sold_symbols.add(sym)
             report.accepted_sells.append(intent)
 
-        # Track bull vs bear directional ETFs to block opposing bull-leveraged & bear-inverse conflicts
-        has_bull_lev = any(float(p.qty) > 0 and is_bull_leveraged_etf(s) for s, p in portfolio.positions.items())
-        has_bear_inv = any(float(p.qty) > 0 and is_inverse_etf(s) for s, p in portfolio.positions.items())
+        # P0: Track bull vs bear directional ETFs across BOTH holdings AND open/partial pending buy orders
+        has_bull_lev = any(
+            float(p.qty) > 0 and is_bull_leveraged_etf(s) for s, p in portfolio.positions.items()
+        ) or any(is_bull_leveraged_etf(s) for s in pending_buy_syms)
+        has_bear_inv = any(
+            float(p.qty) > 0 and is_inverse_etf(s) for s, p in portfolio.positions.items()
+        ) or any(is_inverse_etf(s) for s in pending_buy_syms)
         active_regime_name = str((context.market_regime or {}).get("regime") or "").strip().upper() if context else ""
 
-        # Pass 3: evaluate BUYs in priority order with conflict, ownership, per-strategy & account-wide caps
+        # P0: Live/Paper final-stage entry safety gate (exits in Pass 2 already passed!)
+        live_entry_block_reason: str | None = None
+        if is_live_or_paper:
+            if portfolio.account_risk is None:
+                live_entry_block_reason = "MISSING_ACCOUNT_RISK_STATE"
+            elif portfolio.account_risk.kill_switch_active:
+                live_entry_block_reason = "KILL_SWITCH_ACTIVE"
+            elif context is None or not isinstance(context.market_session, dict) or not context.market_session:
+                live_entry_block_reason = "MISSING_MARKET_SESSION"
+            elif str(context.market_session.get("session") or "").strip().lower() in ("", "closed"):
+                live_entry_block_reason = "MARKET_SESSION_CLOSED"
+            elif not (context.live_quotes or context.live_quote_details):
+                live_entry_block_reason = "MISSING_LIVE_MARKET_DATA"
+            elif context.statuses:
+                from trading_algorithms.data_quality import is_feed_fresh
+
+                for fk in ("market_data", "live_quotes"):
+                    if fk in context.statuses and not is_feed_fresh(context, fk, max_age_hours=1.0)[0]:
+                        live_entry_block_reason = f"STALE_OR_OFFLINE_FEED:{fk}"
+                        break
+
+        def _resolve_suitability(slot_obj: StrategySlot, strategy_id: str) -> float:
+            if not self.apply_regime_suitability or active_regime_name not in REGIME_STRATEGY_SUITABILITY:
+                return 1.0
+            custom_map = slot_obj.regime_suitability or slot_obj.strategy.params.get("regime_suitability")
+            if isinstance(custom_map, dict) and active_regime_name in custom_map:
+                return max(0.0, min(1.5, float(custom_map[active_regime_name])))
+            return float(REGIME_STRATEGY_SUITABILITY[active_regime_name].get(strategy_id, 1.0))
+
+        # Optionally rank competing BUYs by risk-adjusted composite score instead of fixed priority alone
+        ordered_buys = list(raw_buys)
+        if self.allocation_scoring_mode in ("risk_adjusted", "signal_quality_weighted"):
+            def _buy_rank_key(item: tuple[StrategySlot, OrderIntent]) -> tuple[float, int, str, str]:
+                sl_o, it_o = item
+                suit_v = _resolve_suitability(sl_o, it_o.strategy_id)
+                conf_v = max(0.0, min(1.0, float(it_o.confidence)))
+                if sl_o.performance_score is not None:
+                    perf_v = max(0.0, min(1.0, float(sl_o.performance_score)))
+                elif sl_o.expected_sharpe is not None:
+                    perf_v = max(0.0, min(1.0, (float(sl_o.expected_sharpe) + 0.5) / 3.0))
+                else:
+                    perf_v = 0.5
+                raw_rrr = it_o.indicators.get("live_rrr") or it_o.indicators.get("rrr")
+                rrr_v = max(0.0, min(1.0, float(raw_rrr) / 3.0)) if raw_rrr is not None else 0.5
+                score = 0.40 * conf_v + 0.25 * min(1.0, suit_v) + 0.20 * perf_v + 0.15 * rrr_v
+                return (-round(score, 6), sl_o.priority, it_o.strategy_id, it_o.symbol.strip().upper())
+
+            ordered_buys.sort(key=_buy_rank_key)
+
+        tech_overlap_used = float(snap.tech_overlap_effective_usd)
+        bought_underlying_groups: set[str] = set()
+
+        # Pass 3: evaluate BUYs with conflict, ownership, pending-order, regime sizing & account-wide caps
         bought_symbols: set[str] = set()
-        for slot, intent in raw_buys:
+        for slot, intent in ordered_buys:
             sid = intent.strategy_id
             sym = intent.symbol.strip().upper()
             if not slot.enabled:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_DISABLED"})
                 continue
 
+            if live_entry_block_reason is not None:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": live_entry_block_reason})
+                continue
+
+            # Re-validate open/unfilled pending orders at final signal stage
+            if sym in pending_buy_syms or sym in pending_sell_syms:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "PENDING_ORDER_EXISTS"})
+                continue
+
+            # Cash parking guard: block autonomous SGOV/BIL/SHV parking when parking is disabled
+            if is_cash_parking_etf(sym):
+                is_invest_sel = bool(intent.indicators.get("is_investment_selection", False))
+                strat_park = bool(slot.strategy.params.get("park_in_safe_asset", False))
+                if not is_invest_sel and not (self.allow_cash_parking_etfs or strat_park):
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "CASH_PARKING_DISABLED"})
+                    continue
+
+            suit = _resolve_suitability(slot, sid)
             if self.apply_regime_suitability and active_regime_name in REGIME_STRATEGY_SUITABILITY:
-                suit = float(REGIME_STRATEGY_SUITABILITY[active_regime_name].get(sid, 1.0))
                 if suit <= 0.0:
                     report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": f"REGIME_UNSUITABLE:{active_regime_name}"})
                     continue
 
-            # Opposing bull leveraged vs bear inverse conflict guard
+            # Opposing bull leveraged vs bear inverse conflict guard (includes holdings + pending buys)
             if (is_bull_leveraged_etf(sym) and has_bear_inv) or (is_inverse_etf(sym) and has_bull_lev):
                 report.conflicts_resolved.append(
                     {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": "OPPOSING_BULL_BEAR_ETF_CONFLICT"}
@@ -424,7 +572,21 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_CROSS_STRATEGY_BUY"})
                 continue
 
-            # Prevent buying a symbol already owned by a different strategy
+            # Guard against duplicate ETF buys tracking the exact same underlying index in one cycle
+            u_grp = get_underlying_group(sym)
+            if (
+                self.prevent_same_underlying_group_buys
+                and not is_leveraged_etf(sym)
+                and u_grp in set(ETF_UNDERLYING_GROUP_MAP.values())
+                and u_grp in bought_underlying_groups
+            ):
+                report.conflicts_resolved.append(
+                    {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": f"DUPLICATE_UNDERLYING_GROUP:{u_grp}"}
+                )
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_UNDERLYING_GROUP"})
+                continue
+
+            # Prevent buying a symbol already owned by a different strategy (position or pending buy)
             existing_pos = portfolio.positions.get(sym)
             if (
                 existing_pos is not None
@@ -442,6 +604,35 @@ class PortfolioCoordinator:
                 )
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OWNED_BY_OTHER_STRATEGY"})
                 continue
+            if sym in pending_buy_owner and pending_buy_owner[sym] != sid:
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OWNED_BY_OTHER_STRATEGY"})
+                continue
+
+            # Apply market-regime suitability multiplier to order sizing WITHOUT double-counting
+            eff_suit_for_cap = 1.0 if slot.regime_pre_applied else suit
+            if (
+                self.apply_regime_suitability
+                and not slot.regime_pre_applied
+                and active_regime_name in REGIME_STRATEGY_SUITABILITY
+                and 0.0 < suit < 1.0
+            ):
+                raw_int_mult = intent.indicators.get("size_multiplier")
+                strat_int_mult = float(raw_int_mult) if (raw_int_mult is not None and float(raw_int_mult) > 0) else 1.0
+                coord_scale = min(1.0, suit / strat_int_mult)
+                intent.indicators["regime_suitability_mult"] = round(suit, 4)
+                intent.indicators["strategy_internal_regime_mult"] = round(strat_int_mult, 4)
+                intent.indicators["coord_regime_scale"] = round(coord_scale, 4)
+                intent.indicators["regime_double_count_avoided"] = True
+                if coord_scale < 0.999:
+                    scaled_qty = float(math.floor(float(intent.qty) * coord_scale))
+                    if scaled_qty < 1.0:
+                        report.rejected_intents.append(
+                            {"symbol": sym, "strategy_id": sid, "reason": f"REGIME_SCALED_BELOW_MIN_QTY:{suit:.2f}"}
+                        )
+                        continue
+                    intent.qty = scaled_qty
+                    if intent.target_weight is not None:
+                        intent.target_weight = round(float(intent.target_weight) * coord_scale, 6)
 
             px = float(intent.limit_price or 0.0)
             notional = float(intent.qty) * px
@@ -449,8 +640,15 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "BP_OR_GROSS_CAP"})
                 continue
 
-            # Per-strategy capital allocation cap
-            slot_cap_usd = equity * max(0.0, min(1.0, float(slot.capital_allocation_pct)))
+            # Common portfolio-level single-stock concentration cap across all 13 strategies
+            if self.max_single_position_pct is not None and equity > 0:
+                existing_mv = max(0.0, float(existing_pos.market_value_usd)) if (existing_pos and float(existing_pos.qty) > 0) else 0.0
+                if (existing_mv + notional) > equity * self.max_single_position_pct + 1e-6:
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "SINGLE_POSITION_CAP"})
+                    continue
+
+            # Per-strategy capital allocation cap (scaled by regime suitability when not pre-applied)
+            slot_cap_usd = equity * max(0.0, min(1.0, float(slot.capital_allocation_pct))) * min(1.0, eff_suit_for_cap)
             if equity > 0 and (strat_exp_used.get(sid, 0.0) + notional) > slot_cap_usd + 1e-6:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "STRATEGY_CAPITAL_CAP"})
                 continue
@@ -460,6 +658,17 @@ class PortfolioCoordinator:
             eff_notional = notional * lev
             if is_lev and notional > rem_lev_usd + 1e-6:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "LEVERAGED_ETF_CAP"})
+                continue
+
+            # Optional look-through tech overlap cap (leveraged ETFs + ordinary tech equities)
+            tech_add = eff_notional * get_tech_overlap_weight(sym)
+            if (
+                self.max_tech_overlap_effective_pct is not None
+                and equity > 0
+                and tech_add > 0.0
+                and (tech_overlap_used + tech_add) > equity * self.max_tech_overlap_effective_pct + 1e-6
+            ):
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "TECH_OVERLAP_EXPOSURE_CAP"})
                 continue
 
             sec = get_gics_sector(sym)
@@ -519,6 +728,9 @@ class PortfolioCoordinator:
 
             report.accepted_buys.append(intent)
             bought_symbols.add(sym)
+            if not is_lev and u_grp in set(ETF_UNDERLYING_GROUP_MAP.values()):
+                bought_underlying_groups.add(u_grp)
+            tech_overlap_used += tech_add
             rem_bp = max(0.0, rem_bp - notional)
             rem_gross_usd = max(0.0, rem_gross_usd - notional)
             rem_open_risk_usd = max(0.0, rem_open_risk_usd - est_risk)

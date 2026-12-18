@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-TRADING_ALGO_REPO = Path("/Users/yoonj/workspace/trading-algorithms")
+TRADING_ALGO_REPO = Path(__file__).resolve().parents[1]
 MERITZ_REPO = Path("/Users/yoonj/workspace/meritz-trading")
 STOCK_API_DIR = Path("/Users/yoonj/workspace/stock-api")
 ETF_API_DIR = Path("/Users/yoonj/workspace/etf-api")

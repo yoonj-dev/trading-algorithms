@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from trading_algorithms.data_quality import validate_live_quote
+from trading_algorithms.data_quality import is_point_in_time_available, validate_live_quote
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
 from trading_algorithms.strategies.base import (
@@ -64,19 +64,26 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
     }
 
     @staticmethod
-    def _is_point_in_time_available(announced_date: str | None, as_of: str, max_age_days: int) -> bool:
-        if not announced_date:
-            return False
-        ad = str(announced_date).strip()[:10]
-        cur = as_of[:10]
-        if len(ad) < 10 or ad > cur:
-            return False  # Strictly block future / unannounced earnings (no look-ahead!)
-        try:
-            import datetime as dt
-            delta = (dt.date.fromisoformat(cur) - dt.date.fromisoformat(ad)).days
-            return 0 <= delta <= max_age_days * 2
-        except ValueError:
-            return False
+    def _is_point_in_time_available(
+        announced_date: str | None,
+        as_of: str,
+        max_age_days: int,
+        *,
+        available_at: str | None = None,
+        announcement_session: str | None = None,
+        context: MarketContext | None = None,
+    ) -> bool:
+        ok, _reason = is_point_in_time_available(
+            as_of=as_of,
+            available_at=available_at,
+            event_date=announced_date,
+            now_utc=(context.fetched_at if context else None),
+            announcement_session=announcement_session,
+            market_session=(context.market_session if context else None),
+            max_age_days=max_age_days * 2,
+            require_timestamp=False,
+        )
+        return ok
 
     def generate_signals(
         self,
@@ -171,10 +178,10 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled_or_session_closed", "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries:
+        if not self.account_risk_allows_entry(portfolio, context) or not regime.allow_new_entries:
             record_diagnostic(context, self.strategy_id, {"status": "blocked_by_risk_or_regime", "regime": regime.regime, "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "blocked_missing_live_quotes", "sells": len(sell_intents), "buys": 0})
             return sell_intents
 
@@ -210,7 +217,16 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
             if self.has_pending_order_for(portfolio, sym):
                 continue
 
-            if not self._is_point_in_time_available(er.get("announced_date"), as_of, max_ann_age):
+            avail_ts = er.get("available_at") or er.get("announced_at") or er.get("published_at")
+            ann_sess = er.get("announcement_session") or er.get("timing")
+            if not self._is_point_in_time_available(
+                er.get("announced_date"),
+                as_of,
+                max_ann_age,
+                available_at=avail_ts,
+                announcement_session=ann_sess,
+                context=context,
+            ):
                 exclusions.append({"symbol": sym, "reason": "EARNINGS_NOT_POINT_IN_TIME_OR_STALE"})
                 continue
 

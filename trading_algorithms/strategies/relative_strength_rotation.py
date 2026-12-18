@@ -320,7 +320,7 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         if not bool(params.get("enabled", False)) or not self.session_allows_entry(context):
             record_diagnostic(context, self.strategy_id, {"status": "entries_disabled", "top_ranked": ranked[:6], "sells": len(sell_intents), "buys": 0})
             return sell_intents
-        if not self.account_risk_allows_entry(portfolio) or not regime.allow_new_entries or not market_trend_ok:
+        if not self.account_risk_allows_entry(portfolio, context) or not regime.allow_new_entries or not market_trend_ok:
             record_diagnostic(
                 context,
                 self.strategy_id,
@@ -334,7 +334,7 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                 },
             )
             return sell_intents
-        if is_live_or_paper and (context is None or not (context.live_quotes or context.live_quote_details)):
+        if not self.market_data_allows_entry(context):
             record_diagnostic(
                 context,
                 self.strategy_id,
