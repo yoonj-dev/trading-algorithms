@@ -305,21 +305,56 @@ class MarketRegimeSnapshot:
         return asdict(self)
 
 
-def _regime_profile(regime: str, structural_trend: str) -> tuple[bool, float, float]:
-    """Map (regime, structural_trend) -> (allow_new_entries, size_multiplier, max_positions_scale)."""
+def _regime_profile(
+    regime: str,
+    structural_trend: str,
+    stance: int | None = None,
+) -> tuple[bool, float, float]:
+    """Map (regime, structural_trend, stance) -> (allow_new_entries, size_multiplier, max_positions_scale)."""
     if regime == "CRISIS_HALT":
         return False, 0.0, 0.0
+
+    # Base conservative/balanced profile (preserved when stance is None or < 65)
     if regime == "RISK_OFF_DEFENSIVE":
         mult = 0.35 if structural_trend == "BEAR" else 0.45
-        return True, mult, 0.5
-    if regime == "RISK_ON_TREND":
+        pos_scale = 0.5
+    elif regime == "RISK_ON_TREND":
         if structural_trend == "BEAR":
-            # Bear-market rally: cautious sizing
-            return True, 0.70, 0.8
-        return True, 1.0, 1.0
-    # NEUTRAL_ROTATION
-    mult = 0.60 if structural_trend == "BEAR" else 0.75
-    return True, mult, 0.8
+            mult = 0.70
+            pos_scale = 0.8
+        else:
+            mult = 1.0
+            pos_scale = 1.0
+    else:
+        # NEUTRAL_ROTATION
+        mult = 0.60 if structural_trend == "BEAR" else 0.75
+        pos_scale = 0.8
+
+    # Stance-aware floor for Aggressive (65..89) and Ultra-Aggressive (90..100) profiles
+    if stance is not None:
+        s = max(0, min(100, int(stance)))
+        if s >= 90:
+            if regime == "RISK_OFF_DEFENSIVE":
+                mult = max(mult, 0.55 if structural_trend == "BEAR" else 0.65)
+                pos_scale = max(pos_scale, 0.75)
+            elif regime == "RISK_ON_TREND":
+                mult = max(mult, 0.95 if structural_trend == "BEAR" else 1.0)
+                pos_scale = 1.0
+            else:
+                mult = max(mult, 0.90 if structural_trend == "BEAR" else 1.0)
+                pos_scale = 1.0
+        elif s >= 65:
+            if regime == "RISK_OFF_DEFENSIVE":
+                mult = max(mult, 0.45 if structural_trend == "BEAR" else 0.55)
+                pos_scale = max(pos_scale, 0.65)
+            elif regime == "RISK_ON_TREND":
+                mult = max(mult, 0.85 if structural_trend == "BEAR" else 1.0)
+                pos_scale = 1.0
+            else:
+                mult = max(mult, 0.80 if structural_trend == "BEAR" else 0.90)
+                pos_scale = 1.0
+
+    return True, mult, pos_scale
 
 
 def apply_regime_hysteresis(
@@ -509,7 +544,8 @@ def evaluate_market_regime(
     if leading_sectors:
         reasons.append(f"leaders={','.join(leading_sectors)}")
 
-    allow_entries, size_mult, max_pos_scale = _regime_profile(eff_regime, structural_trend)
+    eff_stance = getattr(context, "portfolio_stance", None) if context is not None else None
+    allow_entries, size_mult, max_pos_scale = _regime_profile(eff_regime, structural_trend, stance=eff_stance)
 
     # P0: Fail closed when strict_live_quotes=True and benchmark live quotes are missing/invalid
     if strict_live_quotes:

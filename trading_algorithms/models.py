@@ -191,6 +191,7 @@ class MarketContext:
     strategy_diagnostics: dict[str, dict[str, Any]] = field(default_factory=dict)
     top_picks_meta: dict[str, Any] = field(default_factory=dict)
     why_stock_by_ticker: dict[str, dict[str, Any]] = field(default_factory=dict)
+    portfolio_stance: int | None = None  # Optional 0..100 stance for regime sizing floor
 
 
 @dataclass(slots=True)
