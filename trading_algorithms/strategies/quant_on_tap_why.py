@@ -38,8 +38,9 @@ class QuantOnTapWhyStrategy(BaseStrategy):
         "min_trigger_score": 0.0,
         "require_high_confidence": False,
         "avoid_why_negative_catalyst": True,
-        "max_positions": 5,
-        "position_size_pct": 0.14,
+        "max_positions": 2,
+        "position_size_pct": 0.50,
+        "min_slot_ratio": 0.30,
         "min_holding_days": 1,
         "cooldown_days": 1,
         "fallback_stop_loss_pct": 4.0,
@@ -73,8 +74,9 @@ class QuantOnTapWhyStrategy(BaseStrategy):
         require_high_conf = bool(params.get("require_high_confidence", False))
         avoid_why_neg = bool(params.get("avoid_why_negative_catalyst", True))
         exit_on_drop = bool(params.get("exit_on_source_drop", True))
-        max_positions = max(1, int(params.get("max_positions", 5)))
-        position_size_pct = max(0.01, float(params.get("position_size_pct", 0.14)))
+        max_positions = max(1, int(params.get("max_positions", 2)))
+        position_size_pct = max(0.01, float(params.get("position_size_pct", 0.50)))
+        min_slot_ratio = max(0.0, float(params.get("min_slot_ratio", 0.30)))
         min_holding_days = max(0, int(params.get("min_holding_days", 1)))
         fallback_stop_pct = max(0.5, float(params.get("fallback_stop_loss_pct", 4.0)))
         fallback_tp_pct = max(1.0, float(params.get("fallback_take_profit_pct", 10.0)))
@@ -94,7 +96,7 @@ class QuantOnTapWhyStrategy(BaseStrategy):
 
         regime = evaluate_market_regime(as_of, market_data, context)
         buffer_rate = 0.0020
-        min_order_usd = 25.0
+        min_order_usd = float(params.get("min_order_usd", 25.0))
 
         why_feed_ready = bool(context is not None and context.why_stock_by_ticker)
         if why_feed_ready and context and context.statuses and "why_stock" in context.statuses:
@@ -205,7 +207,10 @@ class QuantOnTapWhyStrategy(BaseStrategy):
         if use_vix_filter and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
 
-        eff_max_pos = max(1, int(math.floor(max_positions * regime.max_positions_scale + 1e-9)))
+        eff_max_pos = max(
+            1,
+            int(math.floor(max_positions * regime.max_positions_scale + (0.45 if max_positions <= 2 else 1e-9))),
+        )
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
@@ -302,13 +307,19 @@ class QuantOnTapWhyStrategy(BaseStrategy):
 
         candidates.sort(key=lambda x: (-x["composite_score"], x["symbol"]))
         eff_pos_pct = position_size_pct * regime.size_multiplier
+        is_satellite_sleeve = allocated_equity <= float(portfolio.total_equity_usd) * 0.10 + 1e-6
+        eff_min_usd = (
+            max(min_order_usd, allocated_equity * min_slot_ratio)
+            if (min_slot_ratio > 0.0 and "min_order_usd" not in params and is_satellite_sleeve)
+            else min_order_usd
+        )
         buy_intents: list[OrderIntent] = []
         for cand in candidates[:available_slots]:
             sym = cand["symbol"]
             close = cand["close"]
             alloc_usd = min(allocated_equity * eff_pos_pct, projected_bp)
             qty = float(math.floor(alloc_usd / (close * (1.0 + buffer_rate))))
-            if qty < 1.0 or qty * close < min_order_usd:
+            if qty < 1.0 or qty * close < eff_min_usd:
                 continue
 
             exch = self.resolve_exchange(sym, context)
@@ -333,6 +344,7 @@ class QuantOnTapWhyStrategy(BaseStrategy):
                         "why_catalyst": cand["why_catalyst"],
                         "intraday_change_pct": cand["day_chg"],
                         "regime": regime.regime,
+                        "size_multiplier": round(float(regime.size_multiplier), 4),
                         "stop_loss": cand["stop_loss"],
                         "target": cand["target"],
                         "close": round(close, 4),

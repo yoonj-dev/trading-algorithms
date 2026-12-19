@@ -82,48 +82,185 @@ SECTOR_ETFS: dict[str, str] = {
     "SMH": "Semiconductors",
 }
 
-# Accurate GICS Sector mapping
+# Canonical Yahoo Finance / FMP / GICS raw sector names -> SPDR GICS 11 ETF codes
+RAW_SECTOR_TO_GICS_ETF: dict[str, str] = {
+    "technology": "XLK",
+    "information technology": "XLK",
+    "info tech": "XLK",
+    "it": "XLK",
+    "communication services": "XLC",
+    "telecommunication services": "XLC",
+    "communications": "XLC",
+    "telecom": "XLC",
+    "consumer cyclical": "XLY",
+    "consumer discretionary": "XLY",
+    "consumer defensive": "XLP",
+    "consumer staples": "XLP",
+    "financial services": "XLF",
+    "financials": "XLF",
+    "financial": "XLF",
+    "industrials": "XLI",
+    "industrial": "XLI",
+    "energy": "XLE",
+    "healthcare": "XLV",
+    "health care": "XLV",
+    "basic materials": "XLB",
+    "materials": "XLB",
+    "real estate": "XLRE",
+    "utilities": "XLU",
+    "utility": "XLU",
+}
+
+# Runtime dynamic GICS sector map populated from stock-api/data/*.json (curated TICKER_GICS_SECTOR_MAP always wins)
+DYNAMIC_TICKER_GICS_SECTOR_MAP: dict[str, str] = {}
+
+
+def normalize_gics_sector_code(raw_sector: str | None) -> str | None:
+    """Normalize a raw GICS/Yahoo/FMP sector name or SPDR ETF symbol to one of the 11 GICS ETFs."""
+    if not raw_sector:
+        return None
+    cleaned = str(raw_sector).strip()
+    if not cleaned:
+        return None
+    upper = cleaned.upper()
+    if upper in GICS_SECTOR_ETFS:
+        return upper
+    return RAW_SECTOR_TO_GICS_ETF.get(cleaned.lower())
+
+
+def register_dynamic_gics_sectors(
+    mapping: dict[str, str] | None,
+    *,
+    clear_existing: bool = False,
+) -> int:
+    """Register dynamic ticker -> GICS sector mappings (never overrides curated TICKER_GICS_SECTOR_MAP)."""
+    if clear_existing:
+        DYNAMIC_TICKER_GICS_SECTOR_MAP.clear()
+    if not mapping:
+        return 0
+    added = 0
+    for raw_sym, raw_sec in mapping.items():
+        sym = str(raw_sym or "").strip().upper()
+        if not sym or sym in TICKER_GICS_SECTOR_MAP:
+            continue
+        norm = normalize_gics_sector_code(raw_sec)
+        if norm:
+            DYNAMIC_TICKER_GICS_SECTOR_MAP[sym] = norm
+            added += 1
+    return added
+
+
+# Accurate GICS Sector mapping (curated S&P 500 / Nasdaq-100 / Stock on Tap universe + GICS corrections)
 TICKER_GICS_SECTOR_MAP: dict[str, str] = {
-    # Information Technology (XLK)
+    # Information Technology (XLK) — includes held/active ANT, WDC, COHR, BB, IONQ, CRDO, APP
     "NVDA": "XLK", "AMD": "XLK", "AVGO": "XLK", "MU": "XLK", "TSM": "XLK",
     "MRVL": "XLK", "KLAC": "XLK", "LRCX": "XLK", "AMAT": "XLK", "QCOM": "XLK", "ARM": "XLK",
+    "INTC": "XLK", "TXN": "XLK", "ADI": "XLK", "NXPI": "XLK", "ON": "XLK", "MCHP": "XLK",
+    "MPWR": "XLK", "ASML": "XLK", "ENTG": "XLK", "MTSI": "XLK", "SIMO": "XLK", "ALAB": "XLK",
+    "CRDO": "XLK", "COHR": "XLK", "AAOI": "XLK", "LITE": "XLK", "CIEN": "XLK", "ANET": "XLK",
+    "WDC": "XLK", "STX": "XLK", "SNDK": "XLK", "NTAP": "XLK", "PURE": "XLK", "PSTG": "XLK",
+    "DELL": "XLK", "HPE": "XLK", "HPQ": "XLK", "SMCI": "XLK", "IBM": "XLK", "CSCO": "XLK",
     "AAPL": "XLK", "MSFT": "XLK", "ORCL": "XLK", "PLTR": "XLK", "CRWD": "XLK",
     "PANW": "XLK", "CRM": "XLK", "NOW": "XLK", "ADBE": "XLK", "APP": "XLK",
-    "XLK": "XLK", "SMH": "XLK", "IGV": "XLK",
-    "SOXL": "XLK", "TQQQ": "XLK", "TECL": "XLK", "QLD": "XLK",
+    "ACN": "XLK", "INTU": "XLK", "SNPS": "XLK", "CDNS": "XLK", "ADSK": "XLK", "FTNT": "XLK",
+    "WDAY": "XLK", "DDOG": "XLK", "SNOW": "XLK", "NET": "XLK", "ZS": "XLK", "OKTA": "XLK",
+    "MDB": "XLK", "TEAM": "XLK", "HUBS": "XLK", "IOT": "XLK", "DOCU": "XLK", "TWLO": "XLK",
+    "ANT": "XLK", "BB": "XLK", "IONQ": "XLK", "RGTI": "XLK", "QBTS": "XLK", "QUBT": "XLK",
+    "CRWV": "XLK", "NBIS": "XLK", "WULF": "XLK", "IREN": "XLK", "CORZ": "XLK", "VNET": "XLK",
+    "OUST": "XLK", "FSLR": "XLK", "ENPH": "XLK", "SEDG": "XLK", "APH": "XLK", "TEL": "XLK",
+    "GLW": "XLK", "KEYS": "XLK", "TRMB": "XLK", "ZBRA": "XLK", "GDDY": "XLK", "GEN": "XLK",
+    "XLK": "XLK", "VGT": "XLK", "SMH": "XLK", "SOXX": "XLK", "IGV": "XLK", "CIBR": "XLK",
+    "SOXL": "XLK", "TQQQ": "XLK", "TECL": "XLK", "QLD": "XLK", "NVDL": "XLK",
+    "PSQ": "XLK", "SQQQ": "XLK", "SOXS": "XLK",
     # Communication Services (XLC)
     "META": "XLC", "GOOGL": "XLC", "GOOG": "XLC", "NFLX": "XLC",
-    "SPOT": "XLC", "CMCSA": "XLC", "DIS": "XLC", "TMUS": "XLC", "XLC": "XLC",
+    "SPOT": "XLC", "CMCSA": "XLC", "DIS": "XLC", "TMUS": "XLC",
+    "T": "XLC", "VZ": "XLC", "CHTR": "XLC", "EA": "XLC", "TTWO": "XLC", "RBLX": "XLC",
+    "RDDT": "XLC", "PINS": "XLC", "SNAP": "XLC", "TTD": "XLC", "WBD": "XLC", "LYV": "XLC",
+    "TIMB": "XLC", "FDN": "XLC", "XLC": "XLC",
     # Consumer Discretionary (XLY)
     "AMZN": "XLY", "TSLA": "XLY", "HD": "XLY", "BKNG": "XLY",
-    "PDD": "XLY", "MELI": "XLY", "MCD": "XLY", "NKE": "XLY", "XLY": "XLY",
+    "PDD": "XLY", "MELI": "XLY", "MCD": "XLY", "NKE": "XLY",
+    "LOW": "XLY", "TJX": "XLY", "SBUX": "XLY", "CMG": "XLY", "ORLY": "XLY", "AZO": "XLY",
+    "ROST": "XLY", "MAR": "XLY", "HLT": "XLY", "ABNB": "XLY", "DASH": "XLY", "DKNG": "XLY",
+    "LULU": "XLY", "GM": "XLY", "F": "XLY", "STLA": "XLY", "RIVN": "XLY", "LCID": "XLY",
+    "LVWR": "XLY", "DHI": "XLY", "LEN": "XLY", "PHM": "XLY", "HAS": "XLY", "BABA": "XLY",
+    "JD": "XLY", "CVNA": "XLY", "CAVA": "XLY", "SHAK": "XLY", "RCL": "XLY", "CCL": "XLY",
+    "XHB": "XLY", "XRT": "XLY", "TSLL": "XLY", "XLY": "XLY",
     # Consumer Staples (XLP) - COST corrected from XLY -> XLP
-    "COST": "XLP", "WMT": "XLP", "PG": "XLP", "KO": "XLP", "PEP": "XLP", "XLP": "XLP",
-    # Financials (XLF)
+    "COST": "XLP", "WMT": "XLP", "PG": "XLP", "KO": "XLP", "PEP": "XLP",
+    "PM": "XLP", "MO": "XLP", "MDLZ": "XLP", "CL": "XLP", "KMB": "XLP", "GIS": "XLP",
+    "KR": "XLP", "SYY": "XLP", "TGT": "XLP", "MNST": "XLP", "STZ": "XLP", "EL": "XLP",
+    "KHC": "XLP", "HSY": "XLP", "ENR": "XLP", "XLP": "XLP",
+    # Financials (XLF) — includes held/active APO, ICE, SOFI, FISV, MARA
     "JPM": "XLF", "GS": "XLF", "MS": "XLF", "V": "XLF", "MA": "XLF",
-    "ICE": "XLF", "BLK": "XLF", "SCHW": "XLF", "BAC": "XLF", "XLF": "XLF", "KRE": "XLF",
-    # Industrials (XLI) - BR corrected from XLF -> XLI
+    "ICE": "XLF", "BLK": "XLF", "SCHW": "XLF", "BAC": "XLF",
+    "C": "XLF", "WFC": "XLF", "AXP": "XLF", "SPGI": "XLF", "MCO": "XLF", "CME": "XLF",
+    "CB": "XLF", "PGR": "XLF", "TRV": "XLF", "ALL": "XLF", "MMC": "XLF", "AON": "XLF",
+    "APO": "XLF", "BX": "XLF", "KKR": "XLF", "ARES": "XLF", "CG": "XLF", "OWL": "XLF",
+    "BRK-B": "XLF", "BRK.B": "XLF", "USB": "XLF", "PNC": "XLF", "TFC": "XLF", "COF": "XLF",
+    "FIS": "XLF", "FISV": "XLF", "FI": "XLF", "PYPL": "XLF", "XYZ": "XLF", "SQ": "XLF",
+    "AFRM": "XLF", "UPST": "XLF", "SOFI": "XLF", "HOOD": "XLF", "COIN": "XLF", "MARA": "XLF",
+    "RIOT": "XLF", "CLSK": "XLF", "NU": "XLF", "XP": "XLF", "BBD": "XLF", "INTR": "XLF",
+    "XLF": "XLF", "KRE": "XLF", "KBE": "XLF", "FINX": "XLF",
+    # Industrials (XLI) - BR corrected from XLF -> XLI; includes held/active AXON, CPRT
     "GE": "XLI", "CAT": "XLI", "RTX": "XLI", "UBER": "XLI", "ETN": "XLI",
-    "DE": "XLI", "BR": "XLI", "HON": "XLI", "UNP": "XLI", "XLI": "XLI",
+    "DE": "XLI", "BR": "XLI", "HON": "XLI", "UNP": "XLI",
+    "AXON": "XLI", "GEV": "XLI", "VRT": "XLI", "PWR": "XLI", "STRL": "XLI", "EME": "XLI",
+    "FIX": "XLI", "URI": "XLI", "CPRT": "XLI", "PH": "XLI", "ITW": "XLI", "EMR": "XLI",
+    "CARR": "XLI", "TT": "XLI", "JCI": "XLI", "ROK": "XLI", "AME": "XLI", "SWK": "XLI",
+    "LMT": "XLI", "NOC": "XLI", "GD": "XLI", "LHX": "XLI", "BA": "XLI", "HWM": "XLI",
+    "TDG": "XLI", "HEI": "XLI", "KTOS": "XLI", "RKLB": "XLI", "ASTS": "XLI", "JOBY": "XLI",
+    "ACHR": "XLI", "FDX": "XLI", "UPS": "XLI", "CSX": "XLI", "NSC": "XLI", "DAL": "XLI",
+    "UAL": "XLI", "AAL": "XLI", "LUV": "XLI", "JBLU": "XLI", "WM": "XLI", "RSG": "XLI",
+    "CTAS": "XLI", "ADP": "XLI", "PAYX": "XLI", "FLNC": "XLI", "MIR": "XLI", "ENVX": "XLI",
+    "ENVXW": "XLI", "ITA": "XLI", "JETS": "XLI", "XLI": "XLI",
     # Energy (XLE)
-    "XOM": "XLE", "CVX": "XLE", "SLB": "XLE", "COP": "XLE", "XLE": "XLE",
+    "XOM": "XLE", "CVX": "XLE", "SLB": "XLE", "COP": "XLE",
+    "EOG": "XLE", "MPC": "XLE", "PSX": "XLE", "VLO": "XLE", "OXY": "XLE", "HAL": "XLE",
+    "BKR": "XLE", "WMB": "XLE", "KMI": "XLE", "OKE": "XLE", "TRGP": "XLE", "KNTK": "XLE",
+    "FANG": "XLE", "DVN": "XLE", "EQT": "XLE", "EXE": "XLE", "RIG": "XLE", "CCJ": "XLE",
+    "UEC": "XLE", "UGP": "XLE", "XOP": "XLE", "URA": "XLE", "XLE": "XLE",
     # Health Care (XLV)
-    "LLY": "XLV", "UNH": "XLV", "ISRG": "XLV", "ABBV": "XLV", "TMO": "XLV",
-    "JNJ": "XLV", "XLV": "XLV", "XBI": "XLV",
+    "LLY": "XLV", "UNH": "XLV", "ISRG": "XLV", "ABBV": "XLV", "TMO": "XLV", "JNJ": "XLV",
+    "MRK": "XLV", "AMGN": "XLV", "GILD": "XLV", "VRTX": "XLV", "REGN": "XLV", "BMY": "XLV",
+    "PFE": "XLV", "AZN": "XLV", "NVO": "XLV", "SNY": "XLV", "DHR": "XLV", "ABT": "XLV",
+    "MDT": "XLV", "SYK": "XLV", "BSX": "XLV", "EW": "XLV", "ZTS": "XLV", "IDXX": "XLV",
+    "DXCM": "XLV", "GEHC": "XLV", "HCA": "XLV", "CI": "XLV", "ELV": "XLV", "HUM": "XLV",
+    "CVS": "XLV", "MCK": "XLV", "COR": "XLV", "CAH": "XLV", "HIMS": "XLV", "KYMR": "XLV",
+    "PRAX": "XLV", "VERA": "XLV", "MXCT": "XLV", "IHI": "XLV", "XLV": "XLV", "XBI": "XLV",
     # Materials (XLB)
-    "LIN": "XLB", "FCX": "XLB", "NEM": "XLB", "SHW": "XLB", "XLB": "XLB",
+    "LIN": "XLB", "FCX": "XLB", "NEM": "XLB", "SHW": "XLB",
+    "APD": "XLB", "ECL": "XLB", "DD": "XLB", "DOW": "XLB", "LYB": "XLB", "PPG": "XLB",
+    "NUE": "XLB", "STLD": "XLB", "CLF": "XLB", "SID": "XLB", "AA": "XLB", "ALB": "XLB",
+    "MP": "XLB", "UAMY": "XLB", "CF": "XLB", "MOS": "XLB", "CTVA": "XLB", "VMC": "XLB",
+    "MLM": "XLB", "AEM": "XLB", "GOLD": "XLB", "WPM": "XLB", "FNV": "XLB", "PAAS": "XLB",
+    "AG": "XLB", "AYA": "XLB", "BTG": "XLB", "EGO": "XLB", "EXK": "XLB", "PPTA": "XLB",
+    "SA": "XLB", "SBSW": "XLB", "SKE": "XLB", "GDX": "XLB", "XLB": "XLB",
     # Real Estate (XLRE)
-    "PLD": "XLRE", "AMT": "XLRE", "EQIX": "XLRE", "XLRE": "XLRE",
-    # Utilities (XLU) - CEG, VST corrected from XLE -> XLU
-    "CEG": "XLU", "VST": "XLU", "NEE": "XLU", "SO": "XLU", "DUK": "XLU", "XLU": "XLU",
+    "PLD": "XLRE", "AMT": "XLRE", "EQIX": "XLRE",
+    "WELL": "XLRE", "O": "XLRE", "SPG": "XLRE", "DLR": "XLRE", "PSA": "XLRE", "CCI": "XLRE",
+    "VICI": "XLRE", "IRM": "XLRE", "CBRE": "XLRE", "CSGP": "XLRE", "AVB": "XLRE", "EQR": "XLRE",
+    "MPT": "XLRE", "MPW": "XLRE", "OPEN": "XLRE", "OPENZ": "XLRE", "XLRE": "XLRE",
+    # Utilities (XLU) - CEG, VST corrected from XLE -> XLU; includes held PCG
+    "CEG": "XLU", "VST": "XLU", "NEE": "XLU", "SO": "XLU", "DUK": "XLU",
+    "PCG": "XLU", "AEP": "XLU", "EXC": "XLU", "SRE": "XLU", "XEL": "XLU", "PEG": "XLU",
+    "ED": "XLU", "WEC": "XLU", "EIX": "XLU", "ETR": "XLU", "PPL": "XLU", "FE": "XLU",
+    "AEE": "XLU", "CMS": "XLU", "D": "XLU", "NRG": "XLU", "TLN": "XLU", "OKLO": "XLU",
+    "SMR": "XLU", "ELPC": "XLU", "SBS": "XLU", "XLU": "XLU",
 }
 
 TICKER_SUB_INDUSTRY_MAP: dict[str, str] = {
     "NVDA": "SMH", "AMD": "SMH", "AVGO": "SMH", "MU": "SMH", "TSM": "SMH",
     "MRVL": "SMH", "KLAC": "SMH", "LRCX": "SMH", "AMAT": "SMH", "QCOM": "SMH", "ARM": "SMH",
-    "SOXL": "SMH",
+    "INTC": "SMH", "TXN": "SMH", "ADI": "SMH", "NXPI": "SMH", "ON": "SMH", "MCHP": "SMH",
+    "MPWR": "SMH", "ASML": "SMH", "ENTG": "SMH", "MTSI": "SMH", "SIMO": "SMH", "ALAB": "SMH",
+    "CRDO": "SMH", "SOXL": "SMH", "SOXX": "SMH", "NVDL": "SMH",
     "MSFT": "IGV", "ORCL": "IGV", "PLTR": "IGV", "CRWD": "IGV", "PANW": "IGV",
-    "CRM": "IGV", "NOW": "IGV", "ADBE": "IGV",
+    "CRM": "IGV", "NOW": "IGV", "ADBE": "IGV", "APP": "IGV", "INTU": "IGV",
+    "SNPS": "IGV", "CDNS": "IGV", "ADSK": "IGV", "FTNT": "IGV", "WDAY": "IGV",
+    "DDOG": "IGV", "SNOW": "IGV", "NET": "IGV", "ZS": "IGV", "OKTA": "IGV",
+    "MDB": "IGV", "TEAM": "IGV", "HUBS": "IGV", "BB": "IGV", "ANT": "IGV",
 }
 
 CROSS_SECTOR_LIQUID_SEED: list[str] = [
@@ -140,7 +277,8 @@ CROSS_SECTOR_LIQUID_SEED: list[str] = [
 
 
 def get_gics_sector(symbol: str) -> str | None:
-    return TICKER_GICS_SECTOR_MAP.get(symbol.strip().upper())
+    sym = symbol.strip().upper()
+    return TICKER_GICS_SECTOR_MAP.get(sym) or DYNAMIC_TICKER_GICS_SECTOR_MAP.get(sym)
 
 
 get_ticker_gics_sector = get_gics_sector

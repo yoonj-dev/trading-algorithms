@@ -245,7 +245,8 @@ class OnTapQuantPicksStrategy(BaseStrategy):
 
         regime = evaluate_market_regime(as_of, market_data, context)
         buffer_rate = 0.0020
-        min_order_usd = 25.0
+        min_order_usd = float(params.get("min_order_usd", 25.0))
+        min_slot_ratio = max(0.0, float(params.get("min_slot_ratio", 0.0)))
 
         qualifying = self._collect_qualifying_picks(
             context,
@@ -397,7 +398,10 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
 
-        eff_max_pos = max(1, int(math.floor(max_positions * regime.max_positions_scale + 1e-9)))
+        eff_max_pos = max(
+            1,
+            int(math.floor(max_positions * regime.max_positions_scale + (0.45 if max_positions <= 2 else 1e-9))),
+        )
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
@@ -574,13 +578,19 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         candidates.sort(key=lambda x: (-x["composite_score"], x["symbol"]))
 
         eff_pos_pct = position_size_pct * regime.size_multiplier
+        is_satellite_sleeve = allocated_equity <= float(portfolio.total_equity_usd) * 0.10 + 1e-6
+        eff_min_usd = (
+            max(min_order_usd, allocated_equity * min_slot_ratio)
+            if (min_slot_ratio > 0.0 and "min_order_usd" not in params and is_satellite_sleeve)
+            else min_order_usd
+        )
         buy_intents: list[OrderIntent] = []
         for cand in candidates[:available_slots]:
             sym = cand["symbol"]
             close = cand["close"]
             alloc_usd = min(allocated_equity * eff_pos_pct, projected_bp)
             qty = float(math.floor(alloc_usd / (close * (1.0 + buffer_rate))))
-            if qty < 1.0 or qty * close < min_order_usd:
+            if qty < 1.0 or qty * close < eff_min_usd:
                 continue
 
             exch = self.resolve_exchange(sym, context)
@@ -608,6 +618,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                         "horizons": cand["horizons_matched"],
                         "intraday_change_pct": cand["day_chg"],
                         "regime": regime.regime,
+                        "size_multiplier": round(float(regime.size_multiplier), 4),
                         "entry_reference": cand["entry_reference"],
                         "entry_range": cand["entry_range"],
                         "target": cand["target"],

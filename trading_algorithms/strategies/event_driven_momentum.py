@@ -59,15 +59,17 @@ class EventDrivenMomentumStrategy(BaseStrategy):
         "min_sentiment": 0.40,
         "max_news_age_hours": 24.0,
         "min_price_reaction_pct": 1.5,
-        "max_price_reaction_pct": 15.0,
+        "max_price_reaction_pct": 10.0,
         "min_rvol": 1.3,
         "require_above_vwap": True,
         "hard_stop_pct": 4.5,
+        "take_profit_pct": 10.0,
         "atr_stop_mult": 1.6,
         "trailing_stop_pct": 2.5,
         "max_holding_days": 5,
         "max_spread_bps": 40.0,
         "max_quote_age_seconds": 180.0,
+        "allow_extended_entries": False,
         "enforce_position_ownership": True,
         "use_unsettled_sell_proceeds": False,
     }
@@ -87,10 +89,11 @@ class EventDrivenMomentumStrategy(BaseStrategy):
         min_sent = float(params.get("min_sentiment", 0.40))
         max_age_h = float(params.get("max_news_age_hours", 24.0))
         min_rxn = float(params.get("min_price_reaction_pct", 1.5))
-        max_rxn = float(params.get("max_price_reaction_pct", 15.0))
+        max_rxn = float(params.get("max_price_reaction_pct", 10.0))
         min_rvol = float(params.get("min_rvol", 1.3))
         req_vwap = bool(params.get("require_above_vwap", True))
         hard_stop_pct = max(1.0, float(params.get("hard_stop_pct", 4.5)))
+        tp_pct = max(0.0, float(params.get("take_profit_pct", 10.0)))
         atr_stop_mult = float(params.get("atr_stop_mult", 1.6))
         trail_pct = float(params.get("trailing_stop_pct", 2.5))
         max_hold = max(1, int(params.get("max_holding_days", 5)))
@@ -127,11 +130,14 @@ class EventDrivenMomentumStrategy(BaseStrategy):
             peak_px = max(float(pos.peak_price or 0.0), avg_px, px)
             hold_days = count_trading_days_since(bars, pos.entry_date, as_of) if pos.entry_date else 0
             stop_px = max(avg_px * (1.0 - hard_stop_pct / 100.0), float(pos.initial_stop_loss or 0.0))
+            target_px = avg_px * (1.0 + tp_pct / 100.0) if (avg_px > 0 and tp_pct > 0) else None
             trail_px = peak_px * (1.0 - trail_pct / 100.0)
 
             reasons: list[str] = []
             if px <= stop_px:
                 reasons.append(f"event_stop_loss({px:.2f}<={stop_px:.2f})")
+            elif target_px is not None and px >= target_px:
+                reasons.append(f"event_take_profit({px:.2f}>={target_px:.2f})")
             elif peak_px >= avg_px * 1.025 and px <= trail_px:
                 reasons.append(f"event_trailing_stop({px:.2f}<={trail_px:.2f})")
             elif hold_days >= 1 and vwap is not None and px < vwap and px < avg_px * 0.99:
@@ -276,10 +282,11 @@ class EventDrivenMomentumStrategy(BaseStrategy):
 
             atr = calc_atr(bars, 14) if bars else None
             stop_loss = max(px * (1.0 - hard_stop_pct / 100.0), px - atr_stop_mult * atr) if atr else px * (1.0 - hard_stop_pct / 100.0)
+            target_level = round(px * (1.0 + tp_pct / 100.0), 4) if tp_pct > 0 else None
             cand = {
                 "symbol": sym, "price": px, "score": round(ev_score, 2),
                 "event_type": ev_type, "day_chg": round(day_chg, 2), "rvol": rvol,
-                "stop_loss": round(stop_loss, 4), "impact": round(impact, 2),
+                "stop_loss": round(stop_loss, 4), "target": target_level, "impact": round(impact, 2),
             }
             if sym not in best_by_sym or cand["score"] > best_by_sym[sym]["score"]:
                 best_by_sym[sym] = cand
@@ -300,7 +307,16 @@ class EventDrivenMomentumStrategy(BaseStrategy):
                     symbol=cand["symbol"], side="buy", qty=qty, price=px, context=context,
                     target_weight=pos_size_pct * regime.size_multiplier,
                     rationale_summary=f"EventMom buy {cand['symbol']} [{cand['event_type']}]: evScore={cand['score']:.1f}, rxn={cand['day_chg']:+.1f}%",
-                    indicators={"event_score": cand["score"], "event_type": cand["event_type"], "price_reaction_pct": cand["day_chg"], "rvol": cand["rvol"], "stop_loss": cand["stop_loss"]},
+                    indicators={
+                        "event_score": cand["score"],
+                        "event_type": cand["event_type"],
+                        "price_reaction_pct": cand["day_chg"],
+                        "rvol": cand["rvol"],
+                        "stop_loss": cand["stop_loss"],
+                        "target": cand["target"],
+                        "trailing_stop_pct": trail_pct,
+                        "size_multiplier": round(float(regime.size_multiplier), 4),
+                    },
                     feeds_used=["news_events", "live_quotes", "market_data"],
                     confidence=min(0.94, max(0.60, cand["score"] / 100.0)),
                 )

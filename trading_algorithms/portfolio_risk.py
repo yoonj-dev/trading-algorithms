@@ -1019,7 +1019,14 @@ class PortfolioCoordinator:
                     continue
                 tightest_room, tightest_reason = min(violated, key=lambda x: x[0])
                 clamped_qty = float(math.floor((max(0.0, tightest_room) + 1e-6) / px))
-                if clamped_qty < 1.0 or clamped_qty * px < self.min_order_usd:
+                eff_min_resized_usd = float(self.min_order_usd)
+                if bkt == RISK_BUCKET_EXTERNAL_QUANT and equity >= 5000.0:
+                    q_cap_pct = min(
+                        EXTERNAL_QUANT_SINGLE_CAPS.get(sid, 0.05),
+                        float(slot.capital_allocation_pct) if float(slot.capital_allocation_pct) > 0 else 0.05,
+                    )
+                    eff_min_resized_usd = max(eff_min_resized_usd, equity * q_cap_pct * 0.30)
+                if clamped_qty < 1.0 or clamped_qty * px < eff_min_resized_usd:
                     report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": tightest_reason})
                     continue
                 intent.qty = clamped_qty

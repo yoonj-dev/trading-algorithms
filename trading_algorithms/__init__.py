@@ -118,10 +118,12 @@ from trading_algorithms.strategies import (
 from trading_algorithms.universe import (
     CASH_PARKING_ETFS,
     CROSS_SECTOR_LIQUID_SEED,
+    DYNAMIC_TICKER_GICS_SECTOR_MAP,
     ETF_UNDERLYING_GROUP_MAP,
     GICS_SECTOR_ETFS,
     INVERSE_ETFS,
     LEVERAGED_INVERSE_ETFS,
+    RAW_SECTOR_TO_GICS_ETF,
     SUB_INDUSTRY_ETFS,
     TICKER_GICS_SECTOR_MAP,
     UNDERLYING_TECH_OVERLAP_WEIGHTS,
@@ -137,6 +139,8 @@ from trading_algorithms.universe import (
     is_cash_parking_etf,
     is_inverse_etf,
     is_leveraged_etf,
+    normalize_gics_sector_code,
+    register_dynamic_gics_sectors,
 )
 
 __all__ = [
@@ -195,7 +199,9 @@ __all__ = [
     "is_us_early_close",
     "is_us_market_holiday",
     "list_default_strategies",
+    "normalize_gics_sector_code",
     "parse_iso_utc",
+    "register_dynamic_gics_sectors",
     "us_early_close_dates",
     "us_market_holidays",
     "validate_live_quote",

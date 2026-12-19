@@ -199,3 +199,146 @@ def test_split_strategies_exit_immediately_on_source_drop_even_above_sma20() -> 
     empty_ctx = MarketContext(fetched_at="2026-07-30T15:00:00+00:00", execution_mode="backtest")
     assert QuantOnTapStrategy(params={"enabled": False}).generate_signals("2026-07-30", market_data, pf, empty_ctx) == []
 
+
+def test_gics_sector_coverage_and_dynamic_registration_preserves_curated_overrides() -> None:
+    from trading_algorithms.universe import (
+        DYNAMIC_TICKER_GICS_SECTOR_MAP,
+        get_gics_sector,
+        normalize_gics_sector_code,
+        register_dynamic_gics_sectors,
+    )
+
+    # All previously unmapped held / active tickers now resolve to official GICS 11 SPDR ETFs
+    expected = {
+        "ANT": "XLK",
+        "APO": "XLF",
+        "APP": "XLK",
+        "AXON": "XLI",
+        "BB": "XLK",
+        "BR": "XLI",
+        "CEG": "XLU",
+        "COHR": "XLK",
+        "COST": "XLP",
+        "CRDO": "XLK",
+        "IONQ": "XLK",
+        "PCG": "XLU",
+        "VST": "XLU",
+        "WDC": "XLK",
+    }
+    for sym, sec in expected.items():
+        assert get_gics_sector(sym) == sec, f"{sym} expected {sec}, got {get_gics_sector(sym)}"
+
+    assert normalize_gics_sector_code("Technology") == "XLK"
+    assert normalize_gics_sector_code("Financial Services") == "XLF"
+    assert normalize_gics_sector_code("Consumer Cyclical") == "XLY"
+    assert normalize_gics_sector_code("Consumer Defensive") == "XLP"
+    assert normalize_gics_sector_code("Basic Materials") == "XLB"
+
+    # Dynamic registration maps brand-new tickers while strictly preserving curated overrides
+    saved_dyn = dict(DYNAMIC_TICKER_GICS_SECTOR_MAP)
+    try:
+        added = register_dynamic_gics_sectors(
+            {
+                "ZZNEWTECH": "Technology",
+                "BR": "Technology",           # Curated XLI must win!
+                "APP": "Communication Services",  # Curated XLK must win!
+                "COST": "Consumer Cyclical",  # Curated XLP must win!
+            }
+        )
+        assert added == 1
+        assert get_gics_sector("ZZNEWTECH") == "XLK"
+        assert get_gics_sector("BR") == "XLI"
+        assert get_gics_sector("APP") == "XLK"
+        assert get_gics_sector("COST") == "XLP"
+    finally:
+        DYNAMIC_TICKER_GICS_SECTOR_MAP.clear()
+        DYNAMIC_TICKER_GICS_SECTOR_MAP.update(saved_dyn)
+
+
+def test_quant_split_2pos_50pct_dust_slot_floor_and_no_double_regime_discount() -> None:
+    from trading_algorithms.models import Position
+    from trading_algorithms.portfolio_risk import PortfolioCoordinator, StrategySlot
+
+    for cls in (QuantOnTapStrategy, QuantOnTapWhyStrategy, QuantAlphaStrategy):
+        assert cls.default_params["max_positions"] == 2
+        assert cls.default_params["position_size_pct"] == 0.50
+        assert cls.default_params["min_slot_ratio"] == 0.30
+
+    # On a $15,000 account, 5% sleeve = $750 -> min_slot_ratio 0.30 = $225 floor.
+    # If buying power is only $80, quant_on_tap_why must NOT open an $80 dust micro-position!
+    dust_pf = PortfolioState(
+        as_of="2026-07-30",
+        cash_usd=80.0,
+        buying_power_usd=80.0,
+        holdings_value_usd=14_920.0,
+        total_equity_usd=15_000.0,
+        positions={},
+    )
+    strat_why = QuantOnTapWhyStrategy(params={"enabled": True, "capital_allocation_pct": 0.05})
+    ctx = _make_context()
+    ctx.live_quotes["BBB"] = 35.0
+    market_data = {"SPY": _bars(500.0), "QQQ": _bars(450.0), "BBB": _bars(35.0)}
+    assert strat_why.generate_signals("2026-07-30", market_data, dust_pf, ctx) == []
+
+    # PortfolioCoordinator must NOT resize an external_quant order down to a $70 leftover crumb when 5% sleeve is nearly full
+    almost_full_pf = PortfolioState(
+        as_of="2026-07-30",
+        cash_usd=5000.0,
+        buying_power_usd=5000.0,
+        holdings_value_usd=10_000.0,
+        total_equity_usd=15_000.0,  # 5% sleeve = $750; $670 already used -> only $80 room left (< $225 floor)
+        positions={
+            "HELD1": Position("HELD1", "NY", 10.0, 10.0, 67.0, 67.0, 670.0, 0.0, owner_strategy_id="quant_on_tap_why"),
+        },
+    )
+    coord = PortfolioCoordinator(
+        [StrategySlot(QuantOnTapWhyStrategy(params={"enabled": True}), enabled=True, priority=18, capital_allocation_pct=0.05)],
+        capital_pool_mode="shared_pool",
+    )
+    accepted, rep = coord.coordinate_with_report("2026-07-30", market_data, almost_full_pf, context=ctx)
+    assert [a for a in accepted if a.side == "buy"] == []
+    assert any(r["symbol"] == "BBB" and r["reason"] == "STRATEGY_CAPITAL_CAP" for r in rep.rejected_intents)
+
+
+def test_event_driven_momentum_blocks_extended_hours_and_exhausted_spikes_by_default() -> None:
+    from trading_algorithms.models import AccountRiskState, LiveQuote, Position
+    from trading_algorithms.strategies.event_driven_momentum import EventDrivenMomentumStrategy
+
+    bars = _bars(100.0, n=30)
+    spy = _bars(500.0, n=30)
+    as_of = bars[-1].date
+    strat = EventDrivenMomentumStrategy(params={"enabled": True, "capital_allocation_pct": 0.10})
+    assert strat.params["allow_extended_entries"] is False
+    assert strat.params["max_price_reaction_pct"] == 10.0
+
+    pf = PortfolioState(
+        as_of=as_of,
+        cash_usd=10_000.0,
+        buying_power_usd=10_000.0,
+        holdings_value_usd=1_000.0,
+        total_equity_usd=11_000.0,
+        positions={
+            "WINR": Position("WINR", "OQ", 10.0, 10.0, 100.0, 111.0, 1110.0, 110.0, owner_strategy_id="event_driven_momentum"),
+        },
+        account_risk=AccountRiskState(),
+    )
+    # In live after_market: new BUY is blocked, while risk-reducing take-profit SELL (+11% >= +10% TP) STILL fires!
+    ctx_after = MarketContext(
+        fetched_at=f"{as_of}T22:30:00+00:00",
+        execution_mode="live",
+        market_session={"session": "after_market", "is_open_extended": True, "is_open_regular": False},
+        live_quotes={"NVDA": 105.0, "WINR": 111.0},
+        live_quote_details={
+            "NVDA": LiveQuote("NVDA", 105.0, prev_close=100.0, vwap=103.0, volume=3_000_000.0, as_of=f"{as_of}T22:30:00+00:00"),
+            "WINR": LiveQuote("WINR", 111.0, prev_close=100.0, vwap=108.0, volume=2_000_000.0, as_of=f"{as_of}T22:30:00+00:00"),
+        },
+        news_events=[
+            {"symbol": "NVDA", "event_type": "large_contract", "importance": 0.9, "credibility": 0.9, "novelty": 0.9, "relevance": 0.9, "sentiment": 0.85, "published_at": f"{as_of}T21:30:00+00:00"},
+        ],
+    )
+    after_intents = strat.generate_signals(as_of, {"NVDA": bars, "WINR": bars, "SPY": spy}, pf, context=ctx_after)
+    assert [i.symbol for i in after_intents if i.side == "buy"] == []
+    assert [i.symbol for i in after_intents if i.side == "sell"] == ["WINR"]
+    assert "event_take_profit" in after_intents[0].rationale_summary
+
+
