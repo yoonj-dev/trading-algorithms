@@ -466,6 +466,8 @@ class CoordinationReport:
     conflicts_resolved: list[dict[str, Any]] = field(default_factory=list)
     resized_intents: list[dict[str, Any]] = field(default_factory=list)
     capital_pool_mode: str = "fixed_sleeve"
+    soft_target_mode: bool = False
+    target_gross_exposure_pct: float = 0.95
     risk_bucket_caps_pct: dict[str, float] = field(default_factory=dict)
     risk_bucket_used_usd: dict[str, float] = field(default_factory=dict)
 
@@ -508,6 +510,14 @@ class PortfolioCoordinator:
         resize_to_caps: bool | None = None,
         min_order_usd: float = 25.0,
         exempt_etfs_from_single_position_cap: bool = True,
+        soft_target_mode: bool = False,
+        soft_flex_min_score: float = 0.72,
+        soft_gross_flex_pct: float = 0.05,
+        soft_single_flex_pct: float = 0.04,
+        soft_sector_flex_pct: float = 0.10,
+        soft_sub_industry_flex_pct: float = 0.08,
+        soft_bucket_flex_pct: float = 0.05,
+        soft_strategy_flex_pct: float = 0.025,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
@@ -551,6 +561,14 @@ class PortfolioCoordinator:
         self.resize_to_caps = (self.capital_pool_mode == "shared_pool") if resize_to_caps is None else bool(resize_to_caps)
         self.min_order_usd = max(0.0, float(min_order_usd))
         self.exempt_etfs_from_single_position_cap = bool(exempt_etfs_from_single_position_cap)
+        self.soft_target_mode = bool(soft_target_mode)
+        self.soft_flex_min_score = max(0.50, min(0.95, float(soft_flex_min_score)))
+        self.soft_gross_flex_pct = max(0.0, min(0.10, float(soft_gross_flex_pct)))
+        self.soft_single_flex_pct = max(0.0, min(0.12, float(soft_single_flex_pct)))
+        self.soft_sector_flex_pct = max(0.0, min(0.20, float(soft_sector_flex_pct)))
+        self.soft_sub_industry_flex_pct = max(0.0, min(0.15, float(soft_sub_industry_flex_pct)))
+        self.soft_bucket_flex_pct = max(0.0, min(0.10, float(soft_bucket_flex_pct)))
+        self.soft_strategy_flex_pct = max(0.0, min(0.06, float(soft_strategy_flex_pct)))
 
     def _pass1_virtual_allocation_pct(self, slot: StrategySlot) -> float:
         """Determine the sizing equity base (`capital_allocation_pct`) shown to a strategy during signal generation."""
@@ -587,8 +605,10 @@ class PortfolioCoordinator:
         equity = snap.total_equity_usd
         max_open_risk_usd = equity * (self.max_portfolio_open_risk_pct / 100.0)
         rem_open_risk_usd = max(0.0, max_open_risk_usd - snap.open_stop_risk_usd)
-        rem_gross_usd = max(0.0, equity * self.max_gross_exposure_pct - snap.gross_exposure_usd)
-        rem_lev_usd = max(0.0, equity * self.max_leveraged_exposure_pct - snap.leveraged_exposure_usd)
+        gross_used_usd = float(snap.gross_exposure_usd)
+        lev_used_usd = float(snap.leveraged_exposure_usd)
+        rem_gross_usd = max(0.0, equity * self.max_gross_exposure_pct - gross_used_usd)
+        rem_lev_usd = max(0.0, equity * self.max_leveraged_exposure_pct - lev_used_usd)
         rem_bp = portfolio.effective_available_buying_power_usd()
 
         sec_used = dict(snap.sector_exposure_usd)
@@ -642,6 +662,8 @@ class PortfolioCoordinator:
         raw_buys: list[tuple[StrategySlot, OrderIntent]] = []
         report = CoordinationReport(
             capital_pool_mode=self.capital_pool_mode,
+            soft_target_mode=self.soft_target_mode,
+            target_gross_exposure_pct=self.max_gross_exposure_pct,
             risk_bucket_caps_pct=dict(self.risk_bucket_caps_pct),
         )
 
@@ -888,12 +910,33 @@ class PortfolioCoordinator:
             sec = get_gics_sector(sym)
             sub = get_sub_industry(sym)
 
-            # Collect all applicable USD notional caps in canonical evaluation order
+            sig_score_val = float(intent.indicators.get("coord_signal_score", 0.0))
+            flex_scale = (
+                min(1.0, max(0.0, (sig_score_val - self.soft_flex_min_score) / max(0.05, 1.0 - self.soft_flex_min_score)))
+                if (self.soft_target_mode and sig_score_val >= self.soft_flex_min_score)
+                else 0.0
+            )
+            if self.soft_target_mode:
+                intent.indicators["coord_soft_target_mode"] = True
+                intent.indicators["coord_soft_flex_scale"] = round(flex_scale, 4)
+
+            eff_gross_pct = (
+                min(0.96, self.max_gross_exposure_pct + self.soft_gross_flex_pct * flex_scale)
+                if flex_scale > 0.0
+                else self.max_gross_exposure_pct
+            )
+            eff_gross_room = (
+                max(0.0, equity * eff_gross_pct - gross_used_usd)
+                if equity > 0
+                else rem_gross_usd
+            )
+
+            # Collect all applicable USD notional caps/targets in canonical evaluation order
             cap_checks: list[tuple[float, str]] = [
-                (min(rem_bp, rem_gross_usd), "BP_OR_GROSS_CAP"),
+                (min(rem_bp, eff_gross_room), "BP_OR_GROSS_CAP"),
             ]
 
-            # 1) Single-position cap (applies to single-company equities; diversified & leveraged/inverse ETFs use ETF/bucket caps)
+            # 1) Single-position target/cap (applies to single-company equities; diversified & leveraged/inverse ETFs use ETF/bucket targets)
             if (
                 self.max_single_position_pct is not None
                 and equity > 0
@@ -907,34 +950,38 @@ class PortfolioCoordinator:
                     if (existing_pos and float(existing_pos.qty) > 0)
                     else 0.0
                 )
+                eff_single_pct = self.max_single_position_pct + self.soft_single_flex_pct * flex_scale
                 cap_checks.append(
-                    (max(0.0, equity * self.max_single_position_pct - existing_mv), "SINGLE_POSITION_CAP")
+                    (max(0.0, equity * eff_single_pct - existing_mv), "SINGLE_POSITION_CAP")
                 )
 
-            # 2) Per-strategy vs Shared-Pool + Risk-Bucket caps
+            # 2) Per-strategy vs Shared-Pool + Risk-Bucket targets/caps
             if self.capital_pool_mode == "fixed_sleeve":
                 if equity > 0:
                     raw_slot_pct = max(0.0, min(1.0, float(slot.capital_allocation_pct)))
                     if sid in LEVERAGED_STRATEGY_SINGLE_CAPS:
                         raw_slot_pct = min(raw_slot_pct, LEVERAGED_STRATEGY_SINGLE_CAPS[sid])
-                    slot_cap_usd = equity * raw_slot_pct * min(1.0, eff_suit_for_cap)
+                    eff_slot_pct = min(1.0, raw_slot_pct + self.soft_strategy_flex_pct * flex_scale)
+                    slot_cap_usd = equity * eff_slot_pct * min(1.0, eff_suit_for_cap)
                     cap_checks.append(
                         (max(0.0, slot_cap_usd - strat_exp_used.get(sid, 0.0)), "STRATEGY_CAPITAL_CAP")
                     )
             else:
-                # Shared Pool + Risk-Bucket Caps
+                # Shared Pool + Risk-Bucket Targets (with autonomous high-conviction elasticity when soft_target_mode=True)
                 if equity > 0:
                     if bkt == RISK_BUCKET_EXTERNAL_QUANT:
                         bkt_cap_pct = self.risk_bucket_caps_pct.get(RISK_BUCKET_EXTERNAL_QUANT, 0.15)
-                        bkt_room = max(0.0, equity * bkt_cap_pct - bucket_used.get(RISK_BUCKET_EXTERNAL_QUANT, 0.0))
+                        eff_q_bkt_pct = min(0.25, bkt_cap_pct + self.soft_bucket_flex_pct * flex_scale)
+                        bkt_room = max(0.0, equity * eff_q_bkt_pct - bucket_used.get(RISK_BUCKET_EXTERNAL_QUANT, 0.0))
                         cap_checks.append((bkt_room, f"RISK_BUCKET_CAP:{RISK_BUCKET_EXTERNAL_QUANT}"))
 
                         single_q_cap = EXTERNAL_QUANT_SINGLE_CAPS.get(sid, 0.05)
                         if float(slot.capital_allocation_pct) > 0:
                             single_q_cap = min(single_q_cap, float(slot.capital_allocation_pct))
+                        eff_single_q_cap = min(0.10, single_q_cap + self.soft_strategy_flex_pct * flex_scale)
                         q_slot_room = max(
                             0.0,
-                            equity * single_q_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),
+                            equity * eff_single_q_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),
                         )
                         cap_checks.append((q_slot_room, "STRATEGY_CAPITAL_CAP"))
                     elif bkt == RISK_BUCKET_LEVERAGED_INVERSE:
@@ -942,40 +989,48 @@ class PortfolioCoordinator:
                             RISK_BUCKET_LEVERAGED_INVERSE,
                             self.max_leveraged_exposure_pct,
                         )
-                        bkt_room = max(0.0, equity * bkt_cap_pct - bucket_used.get(RISK_BUCKET_LEVERAGED_INVERSE, 0.0))
+                        eff_lev_bkt_pct = min(0.15, bkt_cap_pct)
+                        bkt_room = max(0.0, equity * eff_lev_bkt_pct - bucket_used.get(RISK_BUCKET_LEVERAGED_INVERSE, 0.0))
                         cap_checks.append((bkt_room, "LEVERAGED_ETF_CAP"))
                         single_lev_cap = LEVERAGED_STRATEGY_SINGLE_CAPS.get(sid, bkt_cap_pct)
                         lev_slot_cap = min(bkt_cap_pct, single_lev_cap)
                         if float(slot.capital_allocation_pct) > 0:
                             lev_slot_cap = min(lev_slot_cap, float(slot.capital_allocation_pct))
+                        eff_lev_slot_cap = min(eff_lev_bkt_pct, lev_slot_cap + (self.soft_strategy_flex_pct * 0.8) * flex_scale)
                         if sid in LEVERAGED_STRATEGY_SINGLE_CAPS or float(slot.capital_allocation_pct) > 0:
                             lev_slot_room = max(
                                 0.0,
-                                equity * lev_slot_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),
+                                equity * eff_lev_slot_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),
                             )
                             cap_checks.append((lev_slot_room, "STRATEGY_CAPITAL_CAP"))
                     elif sid in EXTENDED_HOURS_STRATEGY_IDS:
                         ext_cap_pct = self.risk_bucket_caps_pct.get("extended_hours", 0.20)
-                        ext_room = max(0.0, equity * ext_cap_pct - ext_hours_used)
+                        eff_ext_pct = min(0.30, ext_cap_pct + self.soft_bucket_flex_pct * flex_scale)
+                        ext_room = max(0.0, equity * eff_ext_pct - ext_hours_used)
                         cap_checks.append((ext_room, "RISK_BUCKET_CAP:extended_hours"))
 
-            # 3) Unified Leveraged ETF cap
+            # 3) Unified Leveraged ETF target/cap (new BUYs <= 15%; price appreciation never force-trims when enable_cap_auto_trim=False)
             if is_leveraged_etf(sym) or is_inverse_etf(sym):
-                cap_checks.append((rem_lev_usd, "LEVERAGED_ETF_CAP"))
+                eff_lev_total_pct = min(0.15, self.max_leveraged_exposure_pct)
+                eff_lev_room = max(0.0, equity * eff_lev_total_pct - lev_used_usd) if equity > 0 else rem_lev_usd
+                cap_checks.append((eff_lev_room, "LEVERAGED_ETF_CAP"))
 
             # 4) Optional look-through tech overlap cap
             tech_w = get_tech_overlap_weight(sym)
             if self.max_tech_overlap_effective_pct is not None and equity > 0 and tech_w > 0.0:
-                tech_room_eff = max(0.0, equity * self.max_tech_overlap_effective_pct - tech_overlap_used)
+                eff_tech_pct = self.max_tech_overlap_effective_pct + self.soft_sector_flex_pct * flex_scale
+                tech_room_eff = max(0.0, equity * eff_tech_pct - tech_overlap_used)
                 cap_checks.append((tech_room_eff / (lev * tech_w), "TECH_OVERLAP_EXPOSURE_CAP"))
 
-            # 5) GICS sector & sub-industry concentration caps
+            # 5) GICS sector & sub-industry concentration targets/caps
             if not (is_lev and self.exempt_leveraged_from_sector_caps) and sec and equity > 0:
-                sec_room_eff = max(0.0, equity * self.max_sector_exposure_pct - sec_used.get(sec, 0.0))
+                eff_sec_pct = self.max_sector_exposure_pct + self.soft_sector_flex_pct * flex_scale
+                sec_room_eff = max(0.0, equity * eff_sec_pct - sec_used.get(sec, 0.0))
                 cap_checks.append((sec_room_eff / lev, "SECTOR_CONCENTRATION_CAP"))
 
             if not (is_lev and self.exempt_leveraged_from_sector_caps) and sub and equity > 0:
-                sub_room_eff = max(0.0, equity * self.max_sub_industry_exposure_pct - sub_used.get(sub, 0.0))
+                eff_sub_pct = self.max_sub_industry_exposure_pct + self.soft_sub_industry_flex_pct * flex_scale
+                sub_room_eff = max(0.0, equity * eff_sub_pct - sub_used.get(sub, 0.0))
                 cap_checks.append((sub_room_eff / lev, "SUB_INDUSTRY_CONCENTRATION_CAP"))
 
             # 6) Pairwise return correlation concentration cap
@@ -1055,6 +1110,7 @@ class PortfolioCoordinator:
                 bought_underlying_groups.add(u_grp)
             tech_overlap_used += tech_add
             rem_bp = max(0.0, rem_bp - notional)
+            gross_used_usd += notional
             rem_gross_usd = max(0.0, rem_gross_usd - notional)
             rem_open_risk_usd = max(0.0, rem_open_risk_usd - est_risk)
             strat_exp_used[sid] = strat_exp_used.get(sid, 0.0) + notional
@@ -1064,6 +1120,7 @@ class PortfolioCoordinator:
                 ext_hours_used += notional
             sym_eff_exposure[sym] = sym_eff_exposure.get(sym, 0.0) + eff_notional
             if is_leveraged_etf(sym) or is_inverse_etf(sym):
+                lev_used_usd += notional
                 rem_lev_usd = max(0.0, rem_lev_usd - notional)
             if is_bull_leveraged_etf(sym):
                 has_bull_lev = True

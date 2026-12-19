@@ -67,6 +67,7 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         "est_roundtrip_cost_bps": 30.0,
         "vol_decay_lookback_days": 20,
         "rebalance_deadband_pct": 0.02,
+        "enable_cap_auto_trim": True,
         "enable_target_restoration": True,
         "restoration_min_trend_score": 5.0,
         "restoration_vix_max": 22.0,
@@ -137,6 +138,7 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
         rt_cost_pct = max(0.0, float(params.get("est_roundtrip_cost_bps", 30.0))) / 100.0
         vol_lb = max(10, int(params.get("vol_decay_lookback_days", 20)))
         deadband_pct = max(0.0, float(params.get("rebalance_deadband_pct", 0.02)))
+        enable_cap_auto_trim = bool(params.get("enable_cap_auto_trim", True))
         enable_restoration = bool(params.get("enable_target_restoration", True))
         restoration_min_score = float(params.get("restoration_min_trend_score", 5.0))
         restoration_vix_max = float(params.get("restoration_vix_max", 22.0))
@@ -391,7 +393,8 @@ class LeveragedTrendSleeveStrategy(BaseStrategy):
                 elif best_lev is not None and best_lev["symbol"] != sym and entries_enabled:
                     reasons.append(f"rotate_to_stronger_leader({best_lev['symbol']})")
                 elif (
-                    total_equity > 0
+                    enable_cap_auto_trim
+                    and total_equity > 0
                     and math.isfinite(cur_mv)
                     and (
                         (lev_exp_finite and lev_exp > lev_trim_trigger_usd)

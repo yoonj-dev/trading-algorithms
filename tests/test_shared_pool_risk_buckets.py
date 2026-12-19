@@ -307,3 +307,74 @@ def test_rs_rotation_post_deposit_topup_scales_in_undersized_full_slots() -> Non
     assert len(topup_buys) >= 3
     assert all(bool(it.indicators.get("is_topup")) for it in topup_buys)
 
+
+def test_soft_target_mode_90pct_gross_target_no_forced_sell_and_conviction_flex() -> None:
+    """Verify 90% target gross exposure (10% cash reserve target) never force-sells >90% holdings,
+    holds ordinary buys at 90%, and lets high-conviction signals flex autonomously within elastic bounds.
+    """
+    # Portfolio already at 91% invested ($9,100 holdings + $900 cash = $10,000 equity)
+    positions = {
+        "JPM": Position(
+            symbol="JPM",
+            exchange="NY",
+            qty=45.5,
+            sellable_qty=45.5,
+            avg_price=190.0,
+            current_price=200.0,
+            market_value_usd=9100.0,
+            unrealized_pnl_usd=455.0,
+            owner_strategy_id="relative_strength_rotation",
+        )
+    }
+    pf = _mk_portfolio(cash_usd=900.0, positions=positions)
+
+    # 1) Ordinary low-conviction signal (confidence=0.45 -> score < 0.72): respects 90% target (0 new shares, 0 forced sells)
+    ordinary_buy = OrderIntent(
+        strategy_id="swing_trend_following",
+        symbol="LLY",
+        exchange="NY",
+        side="buy",
+        qty=3.0,
+        limit_price=100.0,
+        confidence=0.45,
+        indicators={"live_rrr": 1.1, "stop_loss": 96.0},
+    )
+    # 2) High-conviction A+ signal (confidence=0.96, live_rrr=3.5, score=96 -> coord_signal_score ~0.91):
+    #    flexes autonomously into the +5%p elastic band above 90% without exceeding real $900 buying power
+    elite_buy = OrderIntent(
+        strategy_id="volatility_contraction_breakout",
+        symbol="XOM",
+        exchange="NY",
+        side="buy",
+        qty=5.0,
+        limit_price=100.0,
+        confidence=0.96,
+        indicators={"live_rrr": 3.5, "score": 96.0, "stop_loss": 96.0},
+    )
+
+    coord = PortfolioCoordinator(
+        [
+            StrategySlot(_StubStrategy("swing_trend_following", [ordinary_buy]), enabled=True, priority=20, capital_allocation_pct=0.25),
+            StrategySlot(_StubStrategy("volatility_contraction_breakout", [elite_buy]), enabled=True, priority=15, capital_allocation_pct=0.25),
+        ],
+        capital_pool_mode="shared_pool",
+        soft_target_mode=True,
+        max_gross_exposure_pct=0.90,  # 90% target invested / 10% target cash
+        max_single_position_pct=0.12,
+        max_sector_exposure_pct=0.35,
+        max_portfolio_open_risk_pct=15.0,
+    )
+
+    accepted, report = coord.coordinate_with_report("2026-12-18", {}, pf)
+    assert report.soft_target_mode is True
+    assert report.target_gross_exposure_pct == pytest.approx(0.90)
+    # Zero forced sells even though holdings started at 91% (> 90% target)
+    assert [it for it in accepted if it.side == "sell"] == []
+    # High-conviction XOM flexed into elastic band (resized cleanly within 90%+flex), while ordinary LLY stayed blocked at target
+    accepted_syms = {it.symbol: it for it in accepted if it.side == "buy"}
+    assert "XOM" in accepted_syms
+    assert 1.0 <= accepted_syms["XOM"].qty <= 5.0
+    assert accepted_syms["XOM"].indicators["coord_soft_flex_scale"] > 0.5
+    assert "LLY" not in accepted_syms
+
+
