@@ -6,7 +6,13 @@ import math
 from dataclasses import dataclass
 
 from trading_algorithms.models import PortfolioState
-from trading_algorithms.universe import get_gics_sector, get_leverage_factor, get_sub_industry
+from trading_algorithms.universe import (
+    get_canonical_issuer,
+    get_gics_sector,
+    get_industry_group,
+    get_leverage_factor,
+    get_sub_industry,
+)
 
 
 @dataclass(slots=True)
@@ -38,6 +44,8 @@ def calculate_risk_based_size(
     current_open_risk_usd: float = 0.0,
     max_sub_industry_exposure_pct: float | None = None,
     pending_sub_industry_notional: dict[str, float] | None = None,
+    max_industry_group_exposure_pct: float | None = None,
+    pending_industry_group_notional: dict[str, float] | None = None,
     leverage_factor: float | None = None,
 ) -> SizingResult:
     """Compute share quantity from account risk budget and stop distance with portfolio caps."""
@@ -55,8 +63,15 @@ def calculate_risk_based_size(
     raw_shares = risk_budget_usd / stop_dist
     risk_based_notional = raw_shares * entry_price
 
-    # 2) Single-position cap
-    single_cap_usd = total_equity * max(0.01, float(max_single_position_pct)) * eff_mult
+    # 2) Single-position cap (issuer-aware so GOOGL + GOOG share one cap)
+    single_cap_limit = total_equity * max(0.01, float(max_single_position_pct)) * eff_mult
+    issuer = get_canonical_issuer(symbol)
+    cur_issuer_mv = sum(
+        max(0.0, float(p.market_value_usd))
+        for s, p in portfolio.positions.items()
+        if float(p.qty) > 0 and get_canonical_issuer(s) == issuer
+    )
+    single_cap_usd = max(0.0, single_cap_limit - cur_issuer_mv)
 
     # 3) Gross exposure cap
     cur_holdings = sum(max(0.0, float(p.market_value_usd)) for p in portfolio.positions.values())
@@ -89,7 +104,21 @@ def calculate_risk_based_size(
         ("buying_power", eff_bp / (1.0 + buffer_rate)),
     ]
 
-    # 6) Optional sub-industry exposure cap (e.g., SMH, IGV; leverage-adjusted)
+    # 6a) Optional L2 industry-group exposure cap (e.g., 4530 Semiconductors <= 28%; leverage-adjusted)
+    if max_industry_group_exposure_pct is not None:
+        ig = get_industry_group(symbol)
+        if ig is not None:
+            ig_cap_usd = total_equity * max(0.05, float(max_industry_group_exposure_pct))
+            cur_ig_val = sum(
+                max(0.0, float(p.market_value_usd)) * get_leverage_factor(s)
+                for s, p in portfolio.positions.items()
+                if get_industry_group(s) == ig
+            )
+            cur_ig_val += float((pending_industry_group_notional or {}).get(ig, 0.0))
+            ig_rem = max(0.0, (ig_cap_usd - cur_ig_val) / lev)
+            caps.append(("industry_group_exposure_cap", ig_rem))
+
+    # 6b) Optional L3 sub-industry exposure cap (e.g., 4530_ai_fabless, SMH, IGV; leverage-adjusted)
     if max_sub_industry_exposure_pct is not None:
         sub = get_sub_industry(symbol)
         if sub is not None:

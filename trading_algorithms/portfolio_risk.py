@@ -11,8 +11,11 @@ from trading_algorithms.strategies.base import BaseStrategy, bars_up_to
 from trading_algorithms.universe import (
     ETF_UNDERLYING_GROUP_MAP,
     SECTOR_ETFS,
+    get_canonical_issuer,
     get_gics_sector,
+    get_industry_group,
     get_leverage_factor,
+    get_smart_group,
     get_sub_industry,
     get_tech_overlap_weight,
     get_underlying_group,
@@ -230,7 +233,9 @@ class PortfolioRiskSnapshot:
     leveraged_exposure_usd: float
     leveraged_exposure_pct: float
     sector_exposure_usd: dict[str, float] = field(default_factory=dict)
+    industry_group_exposure_usd: dict[str, float] = field(default_factory=dict)
     sub_industry_exposure_usd: dict[str, float] = field(default_factory=dict)
+    smart_group_exposure_usd: dict[str, float] = field(default_factory=dict)
     strategy_exposure_usd: dict[str, float] = field(default_factory=dict)
     strategy_open_risk_usd: dict[str, float] = field(default_factory=dict)
     tech_overlap_effective_usd: float = 0.0
@@ -259,7 +264,9 @@ def compute_portfolio_risk_snapshot(
     ext_hours_usd = 0.0
     tech_overlap_usd = 0.0
     sector_map: dict[str, float] = {}
+    ig_map: dict[str, float] = {}
     sub_map: dict[str, float] = {}
+    smart_map: dict[str, float] = {}
     strat_exp: dict[str, float] = {}
     strat_risk: dict[str, float] = {}
     underlying_map: dict[str, float] = {}
@@ -294,9 +301,15 @@ def compute_portfolio_risk_snapshot(
         sec = get_gics_sector(sym)
         if sec:
             sector_map[sec] = sector_map.get(sec, 0.0) + eff_mv
+        ig = get_industry_group(sym)
+        if ig:
+            ig_map[ig] = ig_map.get(ig, 0.0) + eff_mv
         sub = get_sub_industry(sym)
         if sub:
             sub_map[sub] = sub_map.get(sub, 0.0) + eff_mv
+        sg = get_smart_group(sym)
+        if sg:
+            smart_map[sg] = smart_map.get(sg, 0.0) + eff_mv
 
         ref_px = float(pos.current_price or pos.avg_price or 0.0)
         stop_px = pos.initial_stop_loss
@@ -341,9 +354,15 @@ def compute_portfolio_risk_snapshot(
         sec = get_gics_sector(sym)
         if sec:
             sector_map[sec] = sector_map.get(sec, 0.0) + eff_val
+        ig = get_industry_group(sym)
+        if ig:
+            ig_map[ig] = ig_map.get(ig, 0.0) + eff_val
         sub = get_sub_industry(sym)
         if sub:
             sub_map[sub] = sub_map.get(sub, 0.0) + eff_val
+        sg = get_smart_group(sym)
+        if sg:
+            smart_map[sg] = smart_map.get(sg, 0.0) + eff_val
 
         if order.stop_loss is not None and order.stop_loss > 0 and order.limit_price > order.stop_loss:
             ord_risk = rem_qty * (order.limit_price - order.stop_loss)
@@ -371,7 +390,9 @@ def compute_portfolio_risk_snapshot(
         leveraged_exposure_usd=round(lev_usd, 4),
         leveraged_exposure_pct=round(lev_pct, 4),
         sector_exposure_usd={k: round(v, 4) for k, v in sector_map.items()},
+        industry_group_exposure_usd={k: round(v, 4) for k, v in ig_map.items()},
         sub_industry_exposure_usd={k: round(v, 4) for k, v in sub_map.items()},
+        smart_group_exposure_usd={k: round(v, 4) for k, v in smart_map.items()},
         strategy_exposure_usd={k: round(v, 4) for k, v in strat_exp.items()},
         strategy_open_risk_usd={k: round(v, 4) for k, v in strat_risk.items()},
         tech_overlap_effective_usd=round(tech_overlap_usd, 4),
@@ -493,6 +514,7 @@ class PortfolioCoordinator:
         max_portfolio_open_risk_pct: float = 4.0,
         max_gross_exposure_pct: float = 0.95,
         max_sector_exposure_pct: float = 0.35,
+        max_industry_group_exposure_pct: float | None = None,
         max_sub_industry_exposure_pct: float = 0.25,
         max_leveraged_exposure_pct: float = 0.15,
         max_correlated_exposure_pct: float | None = None,
@@ -518,11 +540,15 @@ class PortfolioCoordinator:
         soft_sub_industry_flex_pct: float = 0.08,
         soft_bucket_flex_pct: float = 0.05,
         soft_strategy_flex_pct: float = 0.025,
+        enable_smart_diversification_bonus: bool = False,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
         self.max_gross_exposure_pct = float(max_gross_exposure_pct)
         self.max_sector_exposure_pct = float(max_sector_exposure_pct)
+        self.max_industry_group_exposure_pct = (
+            float(max_industry_group_exposure_pct) if max_industry_group_exposure_pct is not None else None
+        )
         self.max_sub_industry_exposure_pct = float(max_sub_industry_exposure_pct)
         self.max_leveraged_exposure_pct = float(max_leveraged_exposure_pct)
         self.max_correlated_exposure_pct = (
@@ -569,6 +595,7 @@ class PortfolioCoordinator:
         self.soft_sub_industry_flex_pct = max(0.0, min(0.15, float(soft_sub_industry_flex_pct)))
         self.soft_bucket_flex_pct = max(0.0, min(0.10, float(soft_bucket_flex_pct)))
         self.soft_strategy_flex_pct = max(0.0, min(0.06, float(soft_strategy_flex_pct)))
+        self.enable_smart_diversification_bonus = bool(enable_smart_diversification_bonus)
 
     def _pass1_virtual_allocation_pct(self, slot: StrategySlot) -> float:
         """Determine the sizing equity base (`capital_allocation_pct`) shown to a strategy during signal generation."""
@@ -612,7 +639,9 @@ class PortfolioCoordinator:
         rem_bp = portfolio.effective_available_buying_power_usd()
 
         sec_used = dict(snap.sector_exposure_usd)
+        ig_used = dict(snap.industry_group_exposure_usd)
         sub_used = dict(snap.sub_industry_exposure_usd)
+        smart_used = dict(snap.smart_group_exposure_usd)
         if self.exempt_leveraged_from_sector_caps:
             for s, pos in portfolio.positions.items():
                 if float(pos.qty) > 0 and (is_leveraged_etf(s) or is_inverse_etf(s)):
@@ -620,9 +649,15 @@ class PortfolioCoordinator:
                     sc = get_gics_sector(s)
                     if sc and sc in sec_used:
                         sec_used[sc] = max(0.0, sec_used[sc] - eff_mv)
+                    igc = get_industry_group(s)
+                    if igc and igc in ig_used:
+                        ig_used[igc] = max(0.0, ig_used[igc] - eff_mv)
                     sb = get_sub_industry(s)
                     if sb and sb in sub_used:
                         sub_used[sb] = max(0.0, sub_used[sb] - eff_mv)
+                    sg = get_smart_group(s)
+                    if sg and sg in smart_used:
+                        smart_used[sg] = max(0.0, smart_used[sg] - eff_mv)
             for po in portfolio.pending_orders or ():
                 if (
                     po.side.strip().lower() == "buy"
@@ -634,9 +669,15 @@ class PortfolioCoordinator:
                     sc = get_gics_sector(po.symbol)
                     if sc and sc in sec_used:
                         sec_used[sc] = max(0.0, sec_used[sc] - eff_mv)
+                    igc = get_industry_group(po.symbol)
+                    if igc and igc in ig_used:
+                        ig_used[igc] = max(0.0, ig_used[igc] - eff_mv)
                     sb = get_sub_industry(po.symbol)
                     if sb and sb in sub_used:
                         sub_used[sb] = max(0.0, sub_used[sb] - eff_mv)
+                    sg = get_smart_group(po.symbol)
+                    if sg and sg in smart_used:
+                        smart_used[sg] = max(0.0, smart_used[sg] - eff_mv)
 
         strat_exp_used = dict(snap.strategy_exposure_usd)
         strat_risk_used = dict(snap.strategy_open_risk_usd)
@@ -769,6 +810,16 @@ class PortfolioCoordinator:
         for sl_o, it_o in ordered_buys:
             suit_v = _resolve_suitability(sl_o, it_o.strategy_id)
             sig_score = compute_signal_priority_score(sl_o, it_o, suitability=suit_v)
+            if self.enable_smart_diversification_bonus and self.capital_pool_mode == "shared_pool" and equity > 0:
+                sg_o = get_smart_group(it_o.symbol)
+                if sg_o:
+                    sg_pct = smart_used.get(sg_o, 0.0) / equity
+                    if sg_pct <= 1e-6:
+                        sig_score = min(1.0, sig_score + 0.02)
+                        it_o.indicators["coord_smart_div_bonus"] = 0.02
+                    elif sg_pct >= 0.12:
+                        sig_score = max(0.0, sig_score - 0.015)
+                        it_o.indicators["coord_smart_div_bonus"] = -0.015
             it_o.indicators["coord_signal_score"] = round(sig_score, 4)
             it_o.indicators["risk_bucket"] = classify_risk_bucket(it_o.strategy_id, it_o.symbol)
 
@@ -785,6 +836,26 @@ class PortfolioCoordinator:
         tech_overlap_used = float(snap.tech_overlap_effective_usd)
         bought_underlying_groups: set[str] = set()
         bought_symbols: set[str] = set()
+        bought_issuers: set[str] = set()
+
+        # Issuer-level exposure & ownership maps (prevents GOOGL+GOOG / BRK-B+BRK-A duplicate bypass)
+        issuer_mv_used: dict[str, float] = {}
+        held_issuer_owner: dict[str, str] = {}
+        pending_buy_issuers: set[str] = set()
+        pending_buy_issuer_owner: dict[str, str] = {}
+        for ps, pos in portfolio.positions.items():
+            if float(pos.qty) > 0:
+                iss = get_canonical_issuer(ps)
+                issuer_mv_used[iss] = issuer_mv_used.get(iss, 0.0) + max(0.0, float(pos.market_value_usd))
+                if pos.owner_strategy_id and iss not in held_issuer_owner:
+                    held_issuer_owner[iss] = str(pos.owner_strategy_id).strip()
+        for po in portfolio.pending_orders or ():
+            if po.side.strip().lower() == "buy" and po.status in ("open", "partial") and po.remaining_qty > 0:
+                iss = get_canonical_issuer(po.symbol)
+                pending_buy_issuers.add(iss)
+                issuer_mv_used[iss] = issuer_mv_used.get(iss, 0.0) + max(0.0, float(po.remaining_notional_usd))
+                if po.owner_strategy_id and iss not in pending_buy_issuer_owner:
+                    pending_buy_issuer_owner[iss] = str(po.owner_strategy_id).strip()
 
         # Pass 3: evaluate BUYs against conflict, ownership, Risk-Bucket Caps & concentration caps
         for slot, intent in ordered_buys:
@@ -831,9 +902,17 @@ class PortfolioCoordinator:
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "CONFLICT_WITH_SELL_SIGNAL"})
                 continue
 
-            if sym in bought_symbols:
+            if sym in bought_symbols or get_canonical_issuer(sym) in bought_issuers:
                 report.conflicts_resolved.append(
                     {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": "DUPLICATE_CROSS_STRATEGY_BUY"}
+                )
+                report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_CROSS_STRATEGY_BUY"})
+                continue
+
+            issuer = get_canonical_issuer(sym)
+            if issuer in pending_buy_issuers and sym not in pending_buy_syms:
+                report.conflicts_resolved.append(
+                    {"symbol": sym, "strategy_id": sid, "side": "buy", "reason": f"DUPLICATE_ISSUER_PENDING_BUY:{issuer}"}
                 )
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "DUPLICATE_CROSS_STRATEGY_BUY"})
                 continue
@@ -852,23 +931,25 @@ class PortfolioCoordinator:
                 continue
 
             existing_pos = portfolio.positions.get(sym)
-            if (
-                existing_pos is not None
-                and float(existing_pos.qty) > 0
-                and existing_pos.owner_strategy_id
-                and str(existing_pos.owner_strategy_id).strip() != sid
-            ):
+            existing_owner = (
+                str(existing_pos.owner_strategy_id).strip()
+                if (existing_pos is not None and float(existing_pos.qty) > 0 and existing_pos.owner_strategy_id)
+                else held_issuer_owner.get(issuer, "")
+            )
+            if existing_owner and existing_owner != sid:
                 report.conflicts_resolved.append(
                     {
                         "symbol": sym,
                         "strategy_id": sid,
                         "side": "buy",
-                        "reason": f"OWNED_BY_OTHER_STRATEGY:{existing_pos.owner_strategy_id}",
+                        "reason": f"OWNED_BY_OTHER_STRATEGY:{existing_owner}",
                     }
                 )
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OWNED_BY_OTHER_STRATEGY"})
                 continue
-            if sym in pending_buy_owner and pending_buy_owner[sym] != sid:
+            if (sym in pending_buy_owner and pending_buy_owner[sym] != sid) or (
+                issuer in pending_buy_issuer_owner and pending_buy_issuer_owner[issuer] != sid
+            ):
                 report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": "OWNED_BY_OTHER_STRATEGY"})
                 continue
 
@@ -908,7 +989,9 @@ class PortfolioCoordinator:
             lev = get_leverage_factor(sym)
             is_lev = is_leveraged_etf(sym) or is_inverse_etf(sym)
             sec = get_gics_sector(sym)
+            ig = get_industry_group(sym)
             sub = get_sub_industry(sym)
+            sg = get_smart_group(sym)
 
             sig_score_val = float(intent.indicators.get("coord_signal_score", 0.0))
             flex_scale = (
@@ -945,10 +1028,11 @@ class PortfolioCoordinator:
                     and (is_diversified_etf(sym) or is_leveraged_etf(sym) or is_inverse_etf(sym))
                 )
             ):
-                existing_mv = (
+                existing_mv = max(
+                    issuer_mv_used.get(issuer, 0.0),
                     max(0.0, float(existing_pos.market_value_usd))
                     if (existing_pos and float(existing_pos.qty) > 0)
-                    else 0.0
+                    else 0.0,
                 )
                 eff_single_pct = self.max_single_position_pct + self.soft_single_flex_pct * flex_scale
                 cap_checks.append(
@@ -1022,11 +1106,21 @@ class PortfolioCoordinator:
                 tech_room_eff = max(0.0, equity * eff_tech_pct - tech_overlap_used)
                 cap_checks.append((tech_room_eff / (lev * tech_w), "TECH_OVERLAP_EXPOSURE_CAP"))
 
-            # 5) GICS sector & sub-industry concentration targets/caps
+            # 5) 3-Level GICS sector (L1), industry group (L2) & selective sub-industry (L3) concentration caps
             if not (is_lev and self.exempt_leveraged_from_sector_caps) and sec and equity > 0:
                 eff_sec_pct = self.max_sector_exposure_pct + self.soft_sector_flex_pct * flex_scale
                 sec_room_eff = max(0.0, equity * eff_sec_pct - sec_used.get(sec, 0.0))
                 cap_checks.append((sec_room_eff / lev, "SECTOR_CONCENTRATION_CAP"))
+
+            if (
+                not (is_lev and self.exempt_leveraged_from_sector_caps)
+                and self.max_industry_group_exposure_pct is not None
+                and ig
+                and equity > 0
+            ):
+                eff_ig_pct = self.max_industry_group_exposure_pct + self.soft_sub_industry_flex_pct * flex_scale
+                ig_room_eff = max(0.0, equity * eff_ig_pct - ig_used.get(ig, 0.0))
+                cap_checks.append((ig_room_eff / lev, "INDUSTRY_GROUP_CONCENTRATION_CAP"))
 
             if not (is_lev and self.exempt_leveraged_from_sector_caps) and sub and equity > 0:
                 eff_sub_pct = self.max_sub_industry_exposure_pct + self.soft_sub_industry_flex_pct * flex_scale
@@ -1106,6 +1200,8 @@ class PortfolioCoordinator:
 
             report.accepted_buys.append(intent)
             bought_symbols.add(sym)
+            bought_issuers.add(issuer)
+            issuer_mv_used[issuer] = issuer_mv_used.get(issuer, 0.0) + notional
             if not is_lev and u_grp in set(ETF_UNDERLYING_GROUP_MAP.values()):
                 bought_underlying_groups.add(u_grp)
             tech_overlap_used += tech_add
@@ -1128,8 +1224,12 @@ class PortfolioCoordinator:
                 has_bear_inv = True
             if sec and not (is_lev and self.exempt_leveraged_from_sector_caps):
                 sec_used[sec] = sec_used.get(sec, 0.0) + eff_notional
+            if ig and not (is_lev and self.exempt_leveraged_from_sector_caps):
+                ig_used[ig] = ig_used.get(ig, 0.0) + eff_notional
             if sub and not (is_lev and self.exempt_leveraged_from_sector_caps):
                 sub_used[sub] = sub_used.get(sub, 0.0) + eff_notional
+            if sg and not (is_lev and self.exempt_leveraged_from_sector_caps):
+                smart_used[sg] = smart_used.get(sg, 0.0) + eff_notional
 
         report.risk_bucket_used_usd = {k: round(v, 4) for k, v in bucket_used.items()}
         return report.accepted_sells + report.accepted_buys, report

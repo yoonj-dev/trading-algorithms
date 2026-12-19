@@ -61,8 +61,11 @@ from trading_algorithms.universe import (
     LEVERAGED_INTRADAY_ETFS,
     build_dynamic_universe,
     compute_rvol,
+    get_smart_group,
+    get_sub_industry,
     get_ticker_gics_sector,
     is_leveraged_etf,
+    is_secondary_dual_class,
 )
 
 # Preserved for backward compatibility with runner/tests; v3 expands via CROSS_SECTOR_LIQUID_SEED
@@ -143,6 +146,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         "max_single_position_pct": 0.18,
         "max_sector_exposure_pct": 0.35,
         "max_sub_industry_exposure_pct": 0.25,
+        "max_positions_per_sub_industry": 2,
         "max_gross_exposure_pct": 0.95,
         "max_portfolio_open_risk_pct": 4.0,
         "est_roundtrip_cost_bps": 22.0,
@@ -541,7 +545,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
         seen: set[str] = set()
         for sym in params.get("universe") or CROSS_SECTOR_LIQUID_SEED:
             s = str(sym).strip().upper()
-            if s and s not in seen:
+            if s and not is_secondary_dual_class(s) and s not in seen:
                 seen.add(s)
                 raw_pool.append(s)
 
@@ -556,7 +560,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
                 max_age_hours=float(params.get("max_external_feed_age_hours", 24.0)),
             )
             for sym in sorted(top_pick_scores):
-                if sym not in seen:
+                if not is_secondary_dual_class(sym) and sym not in seen:
                     seen.add(sym)
                     raw_pool.append(sym)
 
@@ -803,11 +807,27 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             if po.side.strip().lower() == "buy" and po.status in ("open", "partial") and po.remaining_notional_usd > 0:
                 pending_gross_usd += po.remaining_notional_usd
 
+        raw_max_per_sub = params.get("max_positions_per_sub_industry", 2)
+        max_per_sub = int(raw_max_per_sub) if (raw_max_per_sub is not None and int(raw_max_per_sub) > 0) else 0
+        sub_ind_counts: dict[str, int] = {}
+        if max_per_sub > 0:
+            for held_s in occupied_slots:
+                if held_s in exited_symbols:
+                    continue
+                sg_h = get_smart_group(held_s) or get_sub_industry(held_s)
+                if sg_h:
+                    sub_ind_counts[sg_h] = sub_ind_counts.get(sg_h, 0) + 1
+
         buy_intents: list[OrderIntent] = []
         for cand in scored_candidates:
             if available_slots is not None and len(buy_intents) >= available_slots:
                 break
             sym = cand["symbol"]
+            if is_secondary_dual_class(sym):
+                continue
+            cand_sg = get_smart_group(sym) or get_sub_industry(sym)
+            if max_per_sub > 0 and not cand["is_etf"] and cand_sg and sub_ind_counts.get(cand_sg, 0) >= max_per_sub:
+                continue
             price = float(cand["price"])
             sec_etf = cand["sector_etf"]
 
@@ -899,6 +919,8 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             current_open_risk_usd += qty * max(0.0, price - float(cand["stop_loss"]))
             if sec_etf:
                 pending_sector_usd[sec_etf] = pending_sector_usd.get(sec_etf, 0.0) + (qty * price)
+            if max_per_sub > 0 and not cand["is_etf"] and cand_sg:
+                sub_ind_counts[cand_sg] = sub_ind_counts.get(cand_sg, 0) + 1
 
         # 3) DEDICATED LEVERAGED INTRADAY SLEEVE (opt-in; SOXL/TQQQ etc., 10-15% equity hard cap, RISK_ON_TREND only)
         sess_for_lev = context.market_session if (context and isinstance(context.market_session, dict)) else {}
@@ -1075,5 +1097,6 @@ class IntradayMarketReactiveV2Baseline(IntradayMarketReactiveStrategy):
         "upgrade_persistence": 1,
         "laggard_min_sector_underperf_pct": -99.0,
         "laggard_atr_mult": 0.0,
+        "max_positions_per_sub_industry": 0,
         "enable_leveraged_intraday_sleeve": False,
     }

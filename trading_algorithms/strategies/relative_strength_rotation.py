@@ -23,7 +23,12 @@ from trading_algorithms.strategies.base import (
     count_trading_days_since,
     record_diagnostic,
 )
-from trading_algorithms.universe import CROSS_SECTOR_LIQUID_SEED, get_gics_sector
+from trading_algorithms.universe import (
+    CROSS_SECTOR_LIQUID_SEED,
+    get_gics_sector,
+    get_sub_industry,
+    is_secondary_dual_class,
+)
 
 
 class RelativeStrengthRotationStrategy(BaseStrategy):
@@ -65,6 +70,7 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         "use_unsettled_sell_proceeds": False,
         "allow_deposit_topup": True,
         "topup_min_deficit_ratio": 0.40,
+        "max_positions_per_sub_industry": 2,
     }
 
     @staticmethod
@@ -95,7 +101,11 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
         context: MarketContext | None = None,
     ) -> list[OrderIntent]:
         params = self.params
-        universe = [str(s).strip().upper() for s in (params.get("universe") or CROSS_SECTOR_LIQUID_SEED) if str(s).strip()]
+        universe = [
+            str(s).strip().upper()
+            for s in (params.get("universe") or CROSS_SECTOR_LIQUID_SEED)
+            if str(s).strip() and not is_secondary_dual_class(str(s).strip().upper())
+        ]
         raw_entry_top_n = params.get("entry_top_n", 4)
         unbounded_top_n = raw_entry_top_n is None or int(raw_entry_top_n) <= 0
         entry_top_n = 0 if unbounded_top_n else max(1, min(50, int(raw_entry_top_n)))
@@ -160,11 +170,11 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             seen_u = set(universe)
             feed_extras: list[tuple[float, str]] = []
             for t, sc in quant_scores.items():
-                if t not in seen_u and sc >= 85.0 and len(market_data.get(t) or []) >= 22:
+                if t not in seen_u and not is_secondary_dual_class(t) and sc >= 85.0 and len(market_data.get(t) or []) >= 22:
                     feed_extras.append((sc, t))
             for t, w_item in (context.why_stock_by_ticker or {}).items():
                 tu = str(t).strip().upper()
-                if tu not in seen_u and isinstance(w_item, dict) and len(market_data.get(tu) or []) >= 22:
+                if tu not in seen_u and not is_secondary_dual_class(tu) and isinstance(w_item, dict) and len(market_data.get(tu) or []) >= 22:
                     wi = evaluate_why_catalyst(context, tu)
                     if wi["is_positive_catalyst"]:
                         feed_extras.append((80.0 + min(20.0, wi["trigger_score"] / 20.0), tu))
@@ -391,6 +401,15 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             topup_rank_cap = eff_top_n
             pool_limit = max(eff_top_n, entry_top_n * 2)
 
+        max_per_sub = max(0, int(params.get("max_positions_per_sub_industry", 2)))
+        sub_industry_counts: dict[str, int] = {}
+        for h_sym in owned_held:
+            if h_sym in exited:
+                continue
+            sub_code = get_sub_industry(h_sym)
+            if sub_code:
+                sub_industry_counts[sub_code] = sub_industry_counts.get(sub_code, 0) + 1
+
         buy_intents: list[OrderIntent] = []
         new_slots_used = 0
         for cand in ranked[:pool_limit]:
@@ -398,6 +417,10 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             is_topup = sym in owned_held
             if not is_topup and available_slots is not None and new_slots_used >= available_slots:
                 continue
+            if not is_topup and max_per_sub > 0:
+                sub_code = get_sub_industry(sym)
+                if sub_code and sub_industry_counts.get(sub_code, 0) >= max_per_sub:
+                    continue
             if is_topup and (not allow_topup or rank_by_sym.get(sym, 999) > topup_rank_cap):
                 continue
             if sym in exited or self.has_pending_order_for(portfolio, sym):
@@ -435,6 +458,9 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             projected_bp = max(0.0, projected_bp - qty * px * (1.0 + buffer_rate))
             if not is_topup:
                 new_slots_used += 1
+                sub_code = get_sub_industry(sym)
+                if sub_code:
+                    sub_industry_counts[sub_code] = sub_industry_counts.get(sub_code, 0) + 1
             atr = cand["atr"]
             stop_loss = max(px * (1.0 - hard_stop_pct / 100.0), px - atr_stop_mult * atr) if atr else px * (1.0 - hard_stop_pct / 100.0)
             entry_feeds = ["market_data"]
