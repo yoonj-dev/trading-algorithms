@@ -52,6 +52,7 @@ from trading_algorithms.event_backtest import (
 from trading_algorithms.portfolio_risk import (
     DEFAULT_RISK_BUCKET_CAPS,
     EXTERNAL_QUANT_SINGLE_CAPS,
+    LEVERAGED_STRATEGY_SINGLE_CAPS,
     REGIME_STRATEGY_SUITABILITY,
     RISK_BUCKET_CORE_SHARED,
     RISK_BUCKET_EXTERNAL_QUANT,
@@ -98,6 +99,7 @@ from trading_algorithms.strategies import (
     EventDrivenMomentumStrategy,
     IntradayMarketReactiveStrategy,
     IntradayMarketReactiveV2Baseline,
+    LeveragedEtfDaytradeStrategy,
     LeveragedTrendSleeveStrategy,
     OnTapQuantPicksStrategy,
     QuantAlphaStrategy,
@@ -150,6 +152,7 @@ __all__ = [
     "IntradayMarketReactiveStrategy",
     "AfterHoursCatalystDriftStrategy",
     "IntradayMarketReactiveV2Baseline",
+    "LeveragedEtfDaytradeStrategy",
     "LeveragedTrendSleeveStrategy",
     "LiveQuote",
     "PreMarketGapCatalystStrategy",

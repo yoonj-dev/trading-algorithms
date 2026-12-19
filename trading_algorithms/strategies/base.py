@@ -69,8 +69,12 @@ STATIC_EXCHANGE_MAP: dict[str, str] = {
     "TZA": "AX",
     "SOXL": "AX",
     "TQQQ": "OQ",
+    "UPRO": "AX",
+    "SPXL": "AX",
     "TECL": "AX",
     "QLD": "AX",
+    "SSO": "AX",
+    "TNA": "AX",
 }
 
 

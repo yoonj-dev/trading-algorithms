@@ -10,6 +10,7 @@ from trading_algorithms import (
     BearMarketTacticalStrategy,
     EarningsSurpriseMomentumStrategy,
     EventDrivenMomentumStrategy,
+    LeveragedEtfDaytradeStrategy,
     LiveQuote,
     MarketContext,
     OHLCVBar,
@@ -58,7 +59,7 @@ class _Stub(BaseStrategy):
 class TestTwelveStrategyRegistryAndSchema:
     def test_registry_and_korean_schema_cover_all_12_strategies(self) -> None:
         strats = list_default_strategies()
-        assert len(strats) == 18
+        assert len(strats) == 19
         sids = {s.strategy_id for s in strats}
         expected = {
             "intraday_market_reactive",
@@ -77,14 +78,15 @@ class TestTwelveStrategyRegistryAndSchema:
             "event_driven_momentum",
             "bear_market_tactical",
             "leveraged_trend_sleeve",
+            "leveraged_etf_daytrade",
             "premarket_gap_catalyst",
             "afterhours_catalyst_drift",
         }
         assert sids == expected
         schema = export_config_schema()
         assert set(schema["strategies"].keys()) == expected
-        # Verify Korean labels & descriptions on new aggressive & extended-hours strategies
-        for sid in ("earnings_surprise_momentum", "opening_range_breakout", "short_term_mean_reversion", "relative_strength_rotation", "volatility_contraction_breakout", "event_driven_momentum", "bear_market_tactical", "leveraged_trend_sleeve", "premarket_gap_catalyst", "afterhours_catalyst_drift"):
+        # Verify Korean labels & descriptions on new aggressive, leveraged daytrade & extended-hours strategies
+        for sid in ("earnings_surprise_momentum", "opening_range_breakout", "short_term_mean_reversion", "relative_strength_rotation", "volatility_contraction_breakout", "event_driven_momentum", "bear_market_tactical", "leveraged_trend_sleeve", "leveraged_etf_daytrade", "premarket_gap_catalyst", "afterhours_catalyst_drift"):
             fields = schema["strategies"][sid]
             assert any(f.get("label_ko") and f.get("description_ko") for f in fields)
 
@@ -276,13 +278,85 @@ class TestPhase2And3AggressiveStrategies:
         assert [it.symbol for it in buys] == ["NVDA"]
 
 
+    def test_leveraged_etf_daytrade_5pct_cap_opposing_inverse_and_eod_flatten(self) -> None:
+        assert is_leveraged_etf("TQQQ") and is_bull_leveraged_etf("TQQQ")
+        assert is_leveraged_etf("UPRO") and is_bull_leveraged_etf("UPRO")
+        assert is_leveraged_etf("SOXL") and is_bull_leveraged_etf("SOXL")
+
+        spy = _bars(500.0, n=35, step=0.6)
+        qqq = _bars(450.0, n=35, step=0.7)
+        smh = _bars(240.0, n=35, step=0.5)
+        tqqq = _bars(70.0, n=35, step=0.3)
+        upro = _bars(80.0, n=35, step=0.3)
+        soxl = _bars(40.0, n=35, step=0.3)
+        as_of = spy[-1].date
+        md = {"SPY": spy, "QQQ": qqq, "SMH": smh, "TQQQ": tqqq, "UPRO": upro, "SOXL": soxl}
+
+        pf = PortfolioState(
+            as_of=as_of,
+            cash_usd=10000.0,
+            buying_power_usd=10000.0,
+            holdings_value_usd=0.0,
+            total_equity_usd=10000.0,
+            account_risk=AccountRiskState(),
+        )
+        ctx = MarketContext(
+            fetched_at=f"{as_of}T15:00:00Z",
+            execution_mode="live",
+            vix=17.5,
+            market_session={"session": "regular", "is_open": True, "minutes_to_regular_close": 180},
+            live_quote_details={
+                "SPY": LiveQuote("SPY", 525.0, prev_close=520.0, open_price=521.0, vwap=522.5, bid=524.95, ask=525.05, as_of=f"{as_of}T15:00:00Z"),
+                "QQQ": LiveQuote("QQQ", 478.0, prev_close=472.0, open_price=473.5, vwap=475.0, bid=477.95, ask=478.05, as_of=f"{as_of}T15:00:00Z"),
+                "SMH": LiveQuote("SMH", 262.0, prev_close=255.0, open_price=256.5, vwap=258.5, bid=261.95, ask=262.05, as_of=f"{as_of}T15:00:00Z"),
+                "TQQQ": LiveQuote("TQQQ", 83.0, prev_close=80.0, open_price=80.8, vwap=81.6, bid=82.97, ask=83.03, volume=9_000_000.0, as_of=f"{as_of}T15:00:00Z"),
+                "UPRO": LiveQuote("UPRO", 92.5, prev_close=90.0, open_price=90.6, vwap=91.3, bid=92.47, ask=92.53, volume=4_000_000.0, as_of=f"{as_of}T15:00:00Z"),
+                "SOXL": LiveQuote("SOXL", 53.5, prev_close=50.0, open_price=51.0, vwap=52.0, bid=53.47, ask=53.53, volume=15_000_000.0, as_of=f"{as_of}T15:00:00Z"),
+            },
+        )
+        # Even if caller passes 20%, strategy hard-clamps deployable sleeve to <= 5% ($500 on $10,000)
+        strat = LeveragedEtfDaytradeStrategy(params={"enabled": True, "capital_allocation_pct": 0.20})
+        buys = [it for it in strat.generate_signals(as_of, md, pf, context=ctx) if it.side == "buy"]
+        assert len(buys) == 1
+        assert buys[0].symbol == "SOXL"
+        assert buys[0].qty * float(buys[0].limit_price or 0.0) <= 500.0 + 1e-6
+
+        # Unified 15% cap: if leveraged_trend_sleeve already holds $1,300 (13%), remaining room is $200 (2%)
+        pos_qld = Position("QLD", "AX", 13, 13, 100.0, 100.0, 1300.0, 0.0, owner_strategy_id="leveraged_trend_sleeve")
+        pf_partial = PortfolioState(
+            as_of=as_of, cash_usd=8700.0, buying_power_usd=8700.0, holdings_value_usd=1300.0, total_equity_usd=10000.0,
+            positions={"QLD": pos_qld}, account_risk=AccountRiskState(),
+        )
+        buys_capped = [it for it in strat.generate_signals(as_of, md, pf_partial, context=ctx) if it.side == "buy"]
+        assert len(buys_capped) == 1
+        assert buys_capped[0].qty * float(buys_capped[0].limit_price or 0.0) <= 200.0 + 1e-6
+
+        # Opposing inverse held -> blocks entry
+        pos_sqqq = Position("SQQQ", "OQ", 10, 10, 30.0, 30.0, 300.0, 0.0, owner_strategy_id="bear_market_tactical")
+        pf_inv = PortfolioState(
+            as_of=as_of, cash_usd=9700.0, buying_power_usd=9700.0, holdings_value_usd=300.0, total_equity_usd=10000.0,
+            positions={"SQQQ": pos_sqqq}, account_risk=AccountRiskState(),
+        )
+        assert strat.generate_signals(as_of, md, pf_inv, context=ctx) == []
+
+        # Mandatory EOD flatten 15m before regular close
+        pos_soxl = Position("SOXL", "AX", 9, 9, 52.0, 53.5, 481.5, 13.5, entry_date=as_of, owner_strategy_id="leveraged_etf_daytrade")
+        pf_eod = PortfolioState(
+            as_of=as_of, cash_usd=9518.5, buying_power_usd=9518.5, holdings_value_usd=481.5, total_equity_usd=10000.0,
+            positions={"SOXL": pos_soxl}, account_risk=AccountRiskState(),
+        )
+        ctx.market_session = {"session": "regular", "is_open": True, "minutes_to_regular_close": 10}
+        eod_sells = strat.generate_signals(as_of, md, pf_eod, context=ctx)
+        assert len(eod_sells) == 1 and eod_sells[0].side == "sell" and eod_sells[0].symbol == "SOXL"
+
+
 class TestTwelveStrategyEvaluation:
     def test_twelve_strategy_evaluation_returns_extended_metrics_and_correlations(self) -> None:
         res = run_twelve_strategy_evaluation(n_days=20, warmup_days=35, seed=19)
         assert res["evaluation_kind"] == "synthetic_stress_test"
-        assert res["strategy_count"] == 18
-        assert len(res["individual_strategies"]) == 18
-        assert len(res["strategy_correlation_matrix"]) == 18
+        assert res["strategy_count"] == 19
+        assert len(res["individual_strategies"]) == 19
+        assert len(res["strategy_correlation_matrix"]) == 19
         for metric_key in ("return_pct", "cagr_pct", "mdd_pct", "sharpe", "sortino", "calmar", "profit_factor", "win_rate_pct"):
             assert metric_key in res["all_12_combined"]
         assert "delta_return_pct" in res["incremental_12_vs_5"]

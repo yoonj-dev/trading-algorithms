@@ -31,7 +31,7 @@ EXTERNAL_QUANT_STRATEGY_IDS: frozenset[str] = frozenset(
     {"quant_on_tap", "quant_on_tap_why", "quant_alpha", "ontap_quant_picks"}
 )
 LEVERAGED_INVERSE_STRATEGY_IDS: frozenset[str] = frozenset(
-    {"leveraged_trend_sleeve", "bear_market_tactical"}
+    {"leveraged_trend_sleeve", "leveraged_etf_daytrade", "bear_market_tactical"}
 )
 EXTENDED_HOURS_STRATEGY_IDS: frozenset[str] = frozenset(
     {"premarket_gap_catalyst", "afterhours_catalyst_drift"}
@@ -42,6 +42,10 @@ EXTERNAL_QUANT_SINGLE_CAPS: dict[str, float] = {
     "quant_on_tap_why": 0.05,
     "quant_alpha": 0.05,
     "ontap_quant_picks": 0.0,
+}
+
+LEVERAGED_STRATEGY_SINGLE_CAPS: dict[str, float] = {
+    "leveraged_etf_daytrade": 0.05,
 }
 
 DEFAULT_RISK_BUCKET_CAPS: dict[str, float] = {
@@ -109,6 +113,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 1.0,
         "bear_market_tactical": 0.0,
         "leveraged_trend_sleeve": 1.0,
+        "leveraged_etf_daytrade": 1.0,
         "premarket_gap_catalyst": 1.0,
         "afterhours_catalyst_drift": 1.0,
     },
@@ -129,6 +134,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.8,
         "bear_market_tactical": 0.0,
         "leveraged_trend_sleeve": 1.0,
+        "leveraged_etf_daytrade": 0.8,
         "premarket_gap_catalyst": 0.8,
         "afterhours_catalyst_drift": 0.8,
     },
@@ -149,6 +155,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.4,
         "bear_market_tactical": 1.0,
         "leveraged_trend_sleeve": 0.5,
+        "leveraged_etf_daytrade": 0.0,
         "premarket_gap_catalyst": 0.4,
         "afterhours_catalyst_drift": 0.4,
     },
@@ -169,6 +176,7 @@ REGIME_STRATEGY_SUITABILITY: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.0,
         "bear_market_tactical": 0.8,
         "leveraged_trend_sleeve": 0.0,
+        "leveraged_etf_daytrade": 0.0,
         "premarket_gap_catalyst": 0.0,
         "afterhours_catalyst_drift": 0.0,
     },
@@ -559,8 +567,9 @@ class PortfolioCoordinator:
             return min(single_cap, eff)
         if bkt == RISK_BUCKET_LEVERAGED_INVERSE:
             lev_cap = self.risk_bucket_caps_pct.get(RISK_BUCKET_LEVERAGED_INVERSE, self.max_leveraged_exposure_pct)
-            eff = configured if configured > 0 else lev_cap
-            return min(lev_cap, eff)
+            single_lev_cap = LEVERAGED_STRATEGY_SINGLE_CAPS.get(sid, lev_cap)
+            eff = configured if configured > 0 else min(lev_cap, single_lev_cap)
+            return min(lev_cap, single_lev_cap, eff)
         # Core Shared Pool: never starve an enabled core/tactical strategy behind a 0% or tiny fixed sleeve
         if sid == "target_rebalance":
             return configured if configured > 0 else min(self.max_gross_exposure_pct, 0.50)
@@ -905,7 +914,10 @@ class PortfolioCoordinator:
             # 2) Per-strategy vs Shared-Pool + Risk-Bucket caps
             if self.capital_pool_mode == "fixed_sleeve":
                 if equity > 0:
-                    slot_cap_usd = equity * max(0.0, min(1.0, float(slot.capital_allocation_pct))) * min(1.0, eff_suit_for_cap)
+                    raw_slot_pct = max(0.0, min(1.0, float(slot.capital_allocation_pct)))
+                    if sid in LEVERAGED_STRATEGY_SINGLE_CAPS:
+                        raw_slot_pct = min(raw_slot_pct, LEVERAGED_STRATEGY_SINGLE_CAPS[sid])
+                    slot_cap_usd = equity * raw_slot_pct * min(1.0, eff_suit_for_cap)
                     cap_checks.append(
                         (max(0.0, slot_cap_usd - strat_exp_used.get(sid, 0.0)), "STRATEGY_CAPITAL_CAP")
                     )
@@ -932,8 +944,11 @@ class PortfolioCoordinator:
                         )
                         bkt_room = max(0.0, equity * bkt_cap_pct - bucket_used.get(RISK_BUCKET_LEVERAGED_INVERSE, 0.0))
                         cap_checks.append((bkt_room, "LEVERAGED_ETF_CAP"))
+                        single_lev_cap = LEVERAGED_STRATEGY_SINGLE_CAPS.get(sid, bkt_cap_pct)
+                        lev_slot_cap = min(bkt_cap_pct, single_lev_cap)
                         if float(slot.capital_allocation_pct) > 0:
-                            lev_slot_cap = min(bkt_cap_pct, float(slot.capital_allocation_pct))
+                            lev_slot_cap = min(lev_slot_cap, float(slot.capital_allocation_pct))
+                        if sid in LEVERAGED_STRATEGY_SINGLE_CAPS or float(slot.capital_allocation_pct) > 0:
                             lev_slot_room = max(
                                 0.0,
                                 equity * lev_slot_cap * min(1.0, eff_suit_for_cap) - strat_exp_used.get(sid, 0.0),

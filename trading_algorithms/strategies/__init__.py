@@ -1,4 +1,4 @@
-"""Strategy registry and public exports for trading_algorithms (18 strategies)."""
+"""Strategy registry and public exports for trading_algorithms (19 strategies)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from trading_algorithms.strategies.intraday_market_reactive import (
     IntradayMarketReactiveStrategy,
     IntradayMarketReactiveV2Baseline,
 )
+from trading_algorithms.strategies.leveraged_etf_daytrade import LeveragedEtfDaytradeStrategy
 from trading_algorithms.strategies.leveraged_trend_sleeve import LeveragedTrendSleeveStrategy
 from trading_algorithms.strategies.ontap_quant_picks import OnTapQuantPicksStrategy
 from trading_algorithms.strategies.opening_range_breakout import OpeningRangeBreakoutStrategy
@@ -47,6 +48,7 @@ STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     EventDrivenMomentumStrategy.strategy_id: EventDrivenMomentumStrategy,
     BearMarketTacticalStrategy.strategy_id: BearMarketTacticalStrategy,
     LeveragedTrendSleeveStrategy.strategy_id: LeveragedTrendSleeveStrategy,
+    LeveragedEtfDaytradeStrategy.strategy_id: LeveragedEtfDaytradeStrategy,
     # Extended-hours tactical sleeves (Meritz 10-level orderbook)
     PreMarketGapCatalystStrategy.strategy_id: PreMarketGapCatalystStrategy,
     AfterHoursCatalystDriftStrategy.strategy_id: AfterHoursCatalystDriftStrategy,
@@ -92,6 +94,7 @@ __all__ = [
     "EventDrivenMomentumStrategy",
     "BearMarketTacticalStrategy",
     "LeveragedTrendSleeveStrategy",
+    "LeveragedEtfDaytradeStrategy",
     "PreMarketGapCatalystStrategy",
     "AfterHoursCatalystDriftStrategy",
     "STRATEGY_REGISTRY",

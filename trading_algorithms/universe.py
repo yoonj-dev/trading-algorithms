@@ -41,8 +41,12 @@ SUB_INDUSTRY_ETFS: dict[str, str] = {
 LEVERAGED_INTRADAY_ETFS: dict[str, str] = {
     "SOXL": "SMH",   # 3x Semiconductors -> tracks SMH/XLK
     "TQQQ": "XLK",   # 3x Nasdaq-100 -> tracks QQQ/XLK
+    "UPRO": "SPY",   # 3x S&P 500 -> tracks SPY
+    "SPXL": "SPY",   # 3x S&P 500 -> tracks SPY
     "TECL": "XLK",   # 3x Technology -> tracks XLK
     "QLD": "XLK",    # 2x Nasdaq-100 -> tracks QQQ/XLK
+    "SSO": "SPY",    # 2x S&P 500 -> tracks SPY
+    "TNA": "IWM",    # 3x Russell 2000 -> tracks IWM
 }
 
 # 1x Inverse ETFs (tactical bear exposure; multi-day permitted with strict squeeze stops)
@@ -63,8 +67,12 @@ LEVERAGED_INVERSE_ETFS: dict[str, dict[str, Any]] = {
 LEVERAGED_ETF_META: dict[str, dict[str, Any]] = {
     "SOXL": {"leverage": 3.0, "direction": "bull", "underlying": "SMH", "sector": "XLK", "sub_industry": "SMH"},
     "TQQQ": {"leverage": 3.0, "direction": "bull", "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "UPRO": {"leverage": 3.0, "direction": "bull", "underlying": "SPY", "sector": None, "sub_industry": None},
+    "SPXL": {"leverage": 3.0, "direction": "bull", "underlying": "SPY", "sector": None, "sub_industry": None},
     "TECL": {"leverage": 3.0, "direction": "bull", "underlying": "XLK", "sector": "XLK", "sub_industry": None},
     "QLD": {"leverage": 2.0, "direction": "bull", "underlying": "QQQ", "sector": "XLK", "sub_industry": None},
+    "SSO": {"leverage": 2.0, "direction": "bull", "underlying": "SPY", "sector": None, "sub_industry": None},
+    "TNA": {"leverage": 3.0, "direction": "bull", "underlying": "IWM", "sector": None, "sub_industry": None},
     **LEVERAGED_INVERSE_ETFS,
 }
 

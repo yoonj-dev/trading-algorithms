@@ -193,6 +193,14 @@ STRATEGY_ALLOCATION_PROFILES: dict[str, dict[str, Any]] = {
         "is_pure_leveraged": True,
         "label_ko": "중기 추세 레버리지 ETF 슬리브",
     },
+    "leveraged_etf_daytrade": {
+        "beta_tier": 1.00,
+        "base_weight": 0.90,
+        "max_allocation_pct": 0.05,
+        "leverage_bucket": "intraday",
+        "is_pure_leveraged": True,
+        "label_ko": "레버리지 ETF 데이트레이딩 (5%)",
+    },
 }
 
 
@@ -488,9 +496,14 @@ def compute_auto_allocations(
         elif intraday_lev_sids:
             intraday_lev_budget = effective_lev_budget
 
-    # Assign pure-leveraged strategies (e.g., leveraged_trend_sleeve) strictly within multiday_lev_budget
+    # Assign pure-leveraged strategies (e.g., leveraged_trend_sleeve, leveraged_etf_daytrade) strictly within budget & per-strategy cap
     pure_lev_caps = {
-        sid: min(max_single_cap, hard_lev_cap, float(strategy_configs[sid].get("max_leveraged_exposure_pct", hard_lev_cap)))
+        sid: min(
+            max_single_cap,
+            hard_lev_cap,
+            float(STRATEGY_ALLOCATION_PROFILES.get(sid, {}).get("max_allocation_pct", max_single_cap)),
+            float(strategy_configs[sid].get("max_leveraged_exposure_pct", hard_lev_cap)),
+        )
         for sid in active_pure_lev
     }
     pure_lev_allocs = _distribute_with_caps(

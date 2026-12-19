@@ -35,6 +35,7 @@ DEFAULT_REGIME_SUITABILITY_FALLBACK: dict[str, dict[str, float]] = {
         "event_driven_momentum": 1.0,
         "bear_market_tactical": 0.0,
         "leveraged_trend_sleeve": 1.0,
+        "leveraged_etf_daytrade": 1.0,
     },
     "NEUTRAL_ROTATION": {
         "intraday_market_reactive": 0.8,
@@ -53,6 +54,7 @@ DEFAULT_REGIME_SUITABILITY_FALLBACK: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.8,
         "bear_market_tactical": 0.0,
         "leveraged_trend_sleeve": 0.5,
+        "leveraged_etf_daytrade": 0.8,
     },
     "RISK_OFF_DEFENSIVE": {
         "intraday_market_reactive": 0.3,
@@ -71,6 +73,7 @@ DEFAULT_REGIME_SUITABILITY_FALLBACK: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.3,
         "bear_market_tactical": 1.0,
         "leveraged_trend_sleeve": 0.0,
+        "leveraged_etf_daytrade": 0.0,
     },
     "CRISIS_HALT": {
         "intraday_market_reactive": 0.0,
@@ -89,6 +92,7 @@ DEFAULT_REGIME_SUITABILITY_FALLBACK: dict[str, dict[str, float]] = {
         "event_driven_momentum": 0.0,
         "bear_market_tactical": 0.8,
         "leveraged_trend_sleeve": 0.0,
+        "leveraged_etf_daytrade": 0.0,
     },
 }
 
@@ -569,6 +573,9 @@ QUANT_SPLIT_CAP_BY_STRATEGY: dict[str, float] = {
     "quant_alpha": 0.05,
 }
 QUANT_SPLIT_TOTAL_CAP: float = 0.15
+LEVERAGED_DAYTRADE_CAP_BY_STRATEGY: dict[str, float] = {
+    "leveraged_etf_daytrade": 0.05,
+}
 
 
 def validate_strategy_config(
@@ -585,6 +592,8 @@ def validate_strategy_config(
     sid_norm = str(strategy_id or "").strip()
     if sid_norm in QUANT_SPLIT_CAP_BY_STRATEGY and "capital_allocation_pct" not in params:
         resolved["capital_allocation_pct"] = QUANT_SPLIT_CAP_BY_STRATEGY[sid_norm]
+    elif sid_norm in LEVERAGED_DAYTRADE_CAP_BY_STRATEGY and "capital_allocation_pct" not in params:
+        resolved["capital_allocation_pct"] = LEVERAGED_DAYTRADE_CAP_BY_STRATEGY[sid_norm]
 
     for key, val in params.items():
         spec = ALL_FIELD_SPECS.get(key)
@@ -604,6 +613,12 @@ def validate_strategy_config(
 
     if sid_norm in QUANT_SPLIT_CAP_BY_STRATEGY:
         cap_lim = QUANT_SPLIT_CAP_BY_STRATEGY[sid_norm]
+        if float(resolved.get("capital_allocation_pct", 0.0)) > cap_lim + 1e-9:
+            errors.append(
+                f"OUT_OF_RANGE:capital_allocation_pct={resolved['capital_allocation_pct']} > max {cap_lim} for {sid_norm}"
+            )
+    elif sid_norm in LEVERAGED_DAYTRADE_CAP_BY_STRATEGY:
+        cap_lim = LEVERAGED_DAYTRADE_CAP_BY_STRATEGY[sid_norm]
         if float(resolved.get("capital_allocation_pct", 0.0)) > cap_lim + 1e-9:
             errors.append(
                 f"OUT_OF_RANGE:capital_allocation_pct={resolved['capital_allocation_pct']} > max {cap_lim} for {sid_norm}"
@@ -850,6 +865,26 @@ STRATEGY_FIELD_SPECS: dict[str, tuple[ConfigFieldSpec, ...]] = {
         ConfigFieldSpec("est_roundtrip_cost_bps", 30.0, "float", "bps", "Estimated round-trip cost (bps) factored into trend/volatility-decay hurdle.", "costs", 0.0, 150.0, label_ko="예상 왕복 거래비용(bps)", description_ko="변동성 끌림과 함께 순추세 진입 장벽에 반영하는 왕복 거래비용(bps)."),
         ConfigFieldSpec("vix_max_entry", 25.0, "float", "index", "Maximum VIX for new leveraged entries.", "regime", 15.0, 40.0, label_ko="진입 최대 VIX", description_ko="레버리지 신규 진입 허용 최대 VIX 임계치."),
         ConfigFieldSpec("regime_suitability", _default_regime_map("leveraged_trend_sleeve"), "dict", "map", "Market regime sizing multipliers.", "regime", label_ko="국면별 적합도 배수", description_ko="시장 국면별 자본·주문 배수 설정."),
+    ),
+    "leveraged_etf_daytrade": (
+        ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for 5% Leveraged ETF Day-Trading.", "activation", label_ko="전략 활성화", description_ko="TQQQ·UPRO·SOXL 장중 5% 데이트레이딩 슬리브 신규 진입 허용(당일 전량 청산)."),
+        ConfigFieldSpec("priority", 13, "int", "rank", "Execution priority.", "allocation", 1, 100, label_ko="실행 우선순위", description_ko="전략 실행 우선순위."),
+        ConfigFieldSpec("capital_allocation_pct", 0.05, "float", "ratio", "Allocated equity share (max 5%).", "allocation", 0.0, 0.05, label_ko="자본 배분 비중(최대 5%)", description_ko="계좌 순자산 대비 배정 비율(단일 전략 상한 5%, 통합 레버리지 상한 15% 내)."),
+        ConfigFieldSpec("risk_budget_pct", 0.75, "float", "pct", "Open risk budget.", "allocation", 0.25, 5.0, label_ko="전략 위험 예산", description_ko="전략 손절 위험 예산(%)."),
+        ConfigFieldSpec("universe", ["TQQQ", "UPRO", "SOXL"], "list", "tickers", "Target 3x bull leveraged ETFs.", "selection", label_ko="대상 레버리지 ETF", description_ko="장중 단타 대상 3x 상승 레버리지 ETF 목록(기본 TQQQ, UPRO, SOXL)."),
+        ConfigFieldSpec("max_positions", 1, "int", "count", "Maximum concurrent intraday positions.", "positions", 1, 3, label_ko="최대 동시 보유 수", description_ko="동시 보유 가능한 최대 레버리지 ETF 종목 수."),
+        ConfigFieldSpec("min_underlying_change_pct", 0.35, "float", "pct", "Minimum intraday gain on underlying index ETF (QQQ/SPY/SMH).", "selection", 0.05, 5.0, label_ko="기초지수 최소 상승률(%)", description_ko="기초지수 ETF(QQQ·SPY·SMH) 당일 최소 상승률(%)."),
+        ConfigFieldSpec("min_etf_change_pct", 1.0, "float", "pct", "Minimum intraday gain on 3x ETF.", "selection", 0.2, 10.0, label_ko="ETF 최소 모멘텀(%)", description_ko="3배 레버리지 ETF 당일 최소 상승률(%)."),
+        ConfigFieldSpec("max_etf_chase_pct", 9.5, "float", "pct", "Maximum intraday gain on 3x ETF to prevent over-chasing.", "selection", 2.0, 25.0, label_ko="최대 추격매수 제한(%)", description_ko="과열 추격 진입 차단을 위한 당일 상승률 상한(%)."),
+        ConfigFieldSpec("hard_stop_pct", 2.5, "float", "pct", "Intraday hard stop-loss (%).", "exits", 0.5, 10.0, label_ko="장중 고정 손절폭(%)", description_ko="진입가 대비 장중 즉시 손절 비율(%)."),
+        ConfigFieldSpec("take_profit_pct", 5.5, "float", "pct", "Intraday take-profit target (%).", "exits", 1.0, 20.0, label_ko="장중 목표 익절폭(%)", description_ko="진입가 대비 장중 목표 익절 수익률(%)."),
+        ConfigFieldSpec("trailing_activate_pct", 2.2, "float", "pct", "Gain threshold to arm trailing stop (%).", "exits", 0.5, 12.0, label_ko="트레일링 발동 수익률(%)", description_ko="장중 고점 추적 익절 활성화 수익률(%)."),
+        ConfigFieldSpec("trailing_stop_pct", 1.6, "float", "pct", "Trailing stop distance from intraday peak (%).", "exits", 0.4, 10.0, label_ko="트레일링 하락폭(%)", description_ko="보유 중 장중 최고가 대비 하락 시 청산 비율(%)."),
+        ConfigFieldSpec("entry_cutoff_minutes_before_close", 45, "int", "minutes", "Block new buys N minutes before regular close.", "execution", 15, 180, label_ko="신규 진입 마감(종료 N분 전)", description_ko="정규장 종료 N분 전부터 신규 진입을 차단합니다."),
+        ConfigFieldSpec("flatten_minutes_before_close", 15, "int", "minutes", "Mandatory EOD flatten N minutes before regular close.", "exits", 5, 60, label_ko="당일 전량 청산(종료 N분 전)", description_ko="정규장 종료 N분 전 보유 포지션을 오버나이트 없이 전량 청산합니다."),
+        ConfigFieldSpec("vix_max_entry", 26.0, "float", "index", "Maximum VIX for new intraday leveraged entries.", "regime", 15.0, 40.0, label_ko="진입 허용 최대 VIX", description_ko="신규 진입 허용 최대 VIX 지수."),
+        ConfigFieldSpec("max_leveraged_exposure_pct", 0.15, "float", "ratio", "Account-wide unified leveraged/inverse cap (15%).", "leveraged_etf", 0.0, 0.20, label_ko="계좌 레버리지 통합 한도", description_ko="계좌 전체 레버리지·인버스 합산 최대 한도(15%)."),
+        ConfigFieldSpec("regime_suitability", _default_regime_map("leveraged_etf_daytrade"), "dict", "map", "Market regime sizing multipliers.", "regime", label_ko="국면별 적합도 배수", description_ko="시장 국면별 자본·주문 배수 설정."),
     ),
     "premarket_gap_catalyst": (
         ConfigFieldSpec("enabled", False, "bool", "flag", "Enable new entries for Pre-Market Gap Catalyst.", "activation", label_ko="전략 활성화", description_ko="프리장 갭·촉매 선점 신규 진입 허용."),
