@@ -17,7 +17,13 @@ from typing import Any
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.portfolio_risk import compute_portfolio_risk_snapshot
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
-from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_sma, record_diagnostic
+from trading_algorithms.strategies.base import (
+    BaseStrategy,
+    bars_up_to,
+    calc_sma,
+    record_diagnostic,
+    resolve_available_slots,
+)
 from trading_algorithms.universe import (
     INVERSE_ETFS,
     LEVERAGED_INVERSE_ETFS,
@@ -103,7 +109,7 @@ class BearMarketTacticalStrategy(BaseStrategy):
         req_structural_bear = bool(params.get("require_structural_bear", False))
         exit_above_sma20 = bool(params.get("exit_above_spy_sma20", False))
         flatten_mins = int(params.get("flatten_minutes_before_close", 15))
-        max_positions = max(1, int(params.get("max_positions", 2)))
+        raw_max_positions = params.get("max_positions", 2)
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
         is_live_or_paper = exec_mode in ("live", "paper")
 
@@ -290,8 +296,13 @@ class BearMarketTacticalStrategy(BaseStrategy):
             1 for s, p in portfolio.positions.items()
             if math.isfinite(float(p.qty)) and float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
-        available_slots = max(0, max_positions - owned_count)
-        if available_slots <= 0:
+        own_used_usd = sum(
+            max(0.0, float(p.market_value_usd))
+            for s, p in portfolio.positions.items()
+            if math.isfinite(float(p.qty)) and float(p.qty) > 0 and s.strip().upper() not in exited and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
+        )
+        eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         # Unified leveraged ETF headroom (bull + bear combined <= 15% of total equity!)
@@ -312,9 +323,16 @@ class BearMarketTacticalStrategy(BaseStrategy):
             candidates.append((sym, False))
 
         buy_intents: list[OrderIntent] = []
-        slot_frac = 1.0 / float(max(1, max_positions))
+        slot_frac = (
+            max(0.10, min(1.0, float(params.get("position_size_pct", 0.50 if enable_3x else 1.0))))
+            if eff_max_pos is None
+            else (1.0 / float(max(1, eff_max_pos)))
+        )
+        rem_alloc_usd = max(0.0, allocated_equity - own_used_usd)
         for sym, is_3x in candidates:
-            if len(buy_intents) >= available_slots:
+            if available_slots is not None and len(buy_intents) >= available_slots:
+                break
+            if eff_max_pos is None and rem_alloc_usd < min_order_usd:
                 break
             if sym in exited or self.has_pending_order_for(portfolio, sym):
                 continue
@@ -333,9 +351,9 @@ class BearMarketTacticalStrategy(BaseStrategy):
                 continue
 
             if is_3x:
-                target_usd = min(total_equity * lev_target, rem_lev_usd, allocated_equity, projected_bp)
+                target_usd = min(total_equity * lev_target, rem_lev_usd, rem_alloc_usd, projected_bp)
             else:
-                target_usd = min(allocated_equity * slot_frac, projected_bp)
+                target_usd = min(allocated_equity * slot_frac, rem_alloc_usd, projected_bp)
 
             denom = px * (1.0 + buffer_rate)
             if not (math.isfinite(target_usd) and target_usd > 0 and math.isfinite(denom) and denom > 0):
@@ -350,6 +368,7 @@ class BearMarketTacticalStrategy(BaseStrategy):
             if not math.isfinite(notional) or notional < min_order_usd:
                 continue
             projected_bp = max(0.0, projected_bp - notional * (1.0 + buffer_rate))
+            rem_alloc_usd = max(0.0, rem_alloc_usd - notional)
             if is_3x:
                 rem_lev_usd = max(0.0, rem_lev_usd - notional)
 

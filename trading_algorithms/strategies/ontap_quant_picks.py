@@ -13,7 +13,13 @@ from trading_algorithms.data_quality import (
 )
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
-from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_sma, count_trading_days_since
+from trading_algorithms.strategies.base import (
+    BaseStrategy,
+    bars_up_to,
+    calc_sma,
+    count_trading_days_since,
+    resolve_available_slots,
+)
 
 
 def _safe_float(val: Any) -> float | None:
@@ -221,7 +227,7 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         why_bonus_pts = float(params.get("why_catalyst_bonus_pts", 4.0))
         avoid_why_neg = bool(params.get("avoid_why_negative_catalyst", True))
         max_why_age_hours = float(params.get("max_why_age_hours", 36.0))
-        max_positions = max(1, int(params.get("max_positions", 5)))
+        raw_max_positions = params.get("max_positions", 5)
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.14)))
         min_holding_days = max(0, int(params.get("min_holding_days", 1)))
         fallback_stop_pct = max(0.5, float(params.get("fallback_stop_loss_pct", 4.0)))
@@ -398,18 +404,18 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
 
-        eff_max_pos = max(
-            1,
-            int(math.floor(max_positions * regime.max_positions_scale + (0.45 if max_positions <= 2 else 1e-9))),
-        )
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
             if float(pos.qty) > 0 and self._is_owned_by_strategy(pos.owner_strategy_id, context=context)
         }
         occupied_slots = active_held | pending_buys
-        available_slots = max(0, eff_max_pos - len(occupied_slots))
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(
+            raw_max_positions,
+            len(occupied_slots),
+            regime_scale=regime.max_positions_scale,
+        )
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         acct = portfolio.account_risk
@@ -581,14 +587,33 @@ class OnTapQuantPicksStrategy(BaseStrategy):
         is_satellite_sleeve = allocated_equity <= float(portfolio.total_equity_usd) * 0.10 + 1e-6
         eff_min_usd = (
             max(min_order_usd, allocated_equity * min_slot_ratio)
-            if (min_slot_ratio > 0.0 and "min_order_usd" not in params and is_satellite_sleeve)
+            if (min_slot_ratio > 0.0 and min_order_usd <= 25.0 + 1e-6 and is_satellite_sleeve)
             else min_order_usd
         )
+        own_used_usd = sum(
+            max(0.0, float(pos.market_value_usd))
+            for s, pos in portfolio.positions.items()
+            if float(pos.qty) > 0
+            and s.strip().upper() not in exited_symbols
+            and self._is_owned_by_strategy(pos.owner_strategy_id, context=context)
+        ) + sum(
+            max(0.0, float(po.remaining_notional_usd))
+            for po in (portfolio.pending_orders or ())
+            if po.side.strip().lower() == "buy"
+            and po.status in ("open", "partial")
+            and self._is_owned_by_strategy(po.owner_strategy_id, context=context)
+        )
+        rem_sleeve_usd = (
+            max(0.0, allocated_equity - own_used_usd)
+            if available_slots is None
+            else float("inf")
+        )
+        cand_iter = candidates if available_slots is None else candidates[:available_slots]
         buy_intents: list[OrderIntent] = []
-        for cand in candidates[:available_slots]:
+        for cand in cand_iter:
             sym = cand["symbol"]
             close = cand["close"]
-            alloc_usd = min(allocated_equity * eff_pos_pct, projected_bp)
+            alloc_usd = min(allocated_equity * eff_pos_pct, projected_bp, rem_sleeve_usd)
             qty = float(math.floor(alloc_usd / (close * (1.0 + buffer_rate))))
             if qty < 1.0 or qty * close < eff_min_usd:
                 continue
@@ -639,6 +664,9 @@ class OnTapQuantPicksStrategy(BaseStrategy):
                     confidence=min(0.95, max(0.55, cand["composite_score"] / 100.0)),
                 )
             )
-            projected_bp = max(0.0, projected_bp - qty * close * (1.0 + buffer_rate))
+            spent_usd = qty * close * (1.0 + buffer_rate)
+            projected_bp = max(0.0, projected_bp - spent_usd)
+            if math.isfinite(rem_sleeve_usd):
+                rem_sleeve_usd = max(0.0, rem_sleeve_usd - (qty * close))
 
         return sell_intents + buy_intents

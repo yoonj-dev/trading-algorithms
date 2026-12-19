@@ -15,6 +15,7 @@ from trading_algorithms.strategies.base import (
     calc_highest_high,
     calc_sma,
     count_trading_days_since,
+    resolve_available_slots,
 )
 
 
@@ -109,7 +110,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         min_bo_vol_ratio = max(0.0, float(params.get("min_breakout_volume_ratio", 1.15)))
         min_bo_close_loc = max(0.0, min(1.0, float(params.get("min_breakout_close_loc", 0.50))))
         min_holding_days = max(0, int(params.get("min_holding_days", 2)))
-        max_positions = max(1, int(params.get("max_positions", 5)))
+        raw_max_positions = params.get("max_positions", 5)
         position_size_pct = max(0.01, float(params.get("position_size_pct", 0.18)))
 
         use_top_picks = bool(params.get("use_top_picks", True))
@@ -276,15 +277,18 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         if use_vix_filter and context and context.vix is not None and float(context.vix) >= vix_max:
             return sell_intents
 
-        eff_max_pos = max(1, int(math.floor(max_positions * regime.max_positions_scale + 1e-9)))
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
             if float(pos.qty) > 0 and self._is_owned_by_strategy(pos.owner_strategy_id, context=context)
         }
         occupied_slots = active_held | pending_buys
-        available_slots = max(0, eff_max_pos - len(occupied_slots))
-        if available_slots <= 0:
+        eff_max_pos, available_slots = resolve_available_slots(
+            raw_max_positions,
+            len(occupied_slots),
+            regime_scale=regime.max_positions_scale,
+        )
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         acct = portfolio.account_risk
@@ -448,7 +452,7 @@ class SwingTrendFollowingStrategy(BaseStrategy):
         target_usd = eff_pos_pct * allocated_equity
 
         for cand in passing_entries:
-            if len(buy_intents) >= available_slots:
+            if available_slots is not None and len(buy_intents) >= available_slots:
                 break
 
             sym = cand["symbol"]

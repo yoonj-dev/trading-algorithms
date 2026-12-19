@@ -260,7 +260,7 @@ def test_quant_split_2pos_50pct_dust_slot_floor_and_no_double_regime_discount() 
     from trading_algorithms.portfolio_risk import PortfolioCoordinator, StrategySlot
 
     for cls in (QuantOnTapStrategy, QuantOnTapWhyStrategy, QuantAlphaStrategy):
-        assert cls.default_params["max_positions"] == 2
+        assert cls.default_params["max_positions"] == 0
         assert cls.default_params["position_size_pct"] == 0.50
         assert cls.default_params["min_slot_ratio"] == 0.30
 
@@ -292,12 +292,49 @@ def test_quant_split_2pos_50pct_dust_slot_floor_and_no_double_regime_discount() 
         },
     )
     coord = PortfolioCoordinator(
-        [StrategySlot(QuantOnTapWhyStrategy(params={"enabled": True}), enabled=True, priority=18, capital_allocation_pct=0.05)],
+        [StrategySlot(QuantOnTapWhyStrategy(params={"enabled": True, "max_positions": 2}), enabled=True, priority=18, capital_allocation_pct=0.05)],
         capital_pool_mode="shared_pool",
     )
     accepted, rep = coord.coordinate_with_report("2026-07-30", market_data, almost_full_pf, context=ctx)
     assert [a for a in accepted if a.side == "buy"] == []
     assert any(r["symbol"] == "BBB" and r["reason"] == "STRATEGY_CAPITAL_CAP" for r in rep.rejected_intents)
+
+    # With max_positions=0 (unbounded count), strategy itself skips leftover $80 crumb (< $225 floor),
+    # YET if 3 small legacy positions only use $400 of the $750 sleeve ($350 room >= $225 floor),
+    # it CAN deploy the remaining $350 without being artificially blocked by a 2-stock count cap!
+    coord_unbounded_full = PortfolioCoordinator(
+        [StrategySlot(QuantOnTapWhyStrategy(params={"enabled": True, "max_positions": 0}), enabled=True, priority=18, capital_allocation_pct=0.05)],
+        capital_pool_mode="shared_pool",
+    )
+    acc_uf, _ = coord_unbounded_full.coordinate_with_report("2026-07-30", market_data, almost_full_pf, context=ctx)
+    assert [a for a in acc_uf if a.side == "buy"] == []
+
+    three_small_pf = PortfolioState(
+        as_of="2026-07-30",
+        cash_usd=5000.0,
+        buying_power_usd=5000.0,
+        holdings_value_usd=10_000.0,
+        total_equity_usd=15_000.0,  # 5% sleeve = $750; 3 small lots use $400 -> $350 room (>= $225 floor)
+        positions={
+            "H1": Position("H1", "NY", 2.0, 2.0, 50.0, 50.0, 100.0, 0.0, owner_strategy_id="quant_on_tap_why"),
+            "H2": Position("H2", "NY", 4.0, 4.0, 50.0, 50.0, 200.0, 0.0, owner_strategy_id="quant_on_tap_why"),
+            "H3": Position("H3", "NY", 2.0, 2.0, 50.0, 50.0, 100.0, 0.0, owner_strategy_id="quant_on_tap_why"),
+        },
+    )
+    ctx_3 = _make_context()
+    ctx_3.why_stock_by_ticker.update(
+        {
+            "H1": {"trigger_score": 120.0, "confidence": "high", "direction": "up", "headline": "h1"},
+            "H2": {"trigger_score": 120.0, "confidence": "high", "direction": "up", "headline": "h2"},
+            "H3": {"trigger_score": 120.0, "confidence": "high", "direction": "up", "headline": "h3"},
+        }
+    )
+    ctx_3.live_quotes.update({"BBB": 35.0, "H1": 50.0, "H2": 50.0, "H3": 50.0})
+    md_3 = {**market_data, "H1": _bars(50.0), "H2": _bars(50.0), "H3": _bars(50.0)}
+    acc_3, _ = coord_unbounded_full.coordinate_with_report("2026-07-30", md_3, three_small_pf, context=ctx_3)
+    buys_3 = [a for a in acc_3 if a.side == "buy"]
+    assert len(buys_3) == 1 and buys_3[0].symbol == "BBB"
+    assert 225.0 <= (buys_3[0].qty * 35.0) <= 350.0 + 1e-6
 
 
 def test_event_driven_momentum_blocks_extended_hours_and_exhausted_spikes_by_default() -> None:
@@ -340,5 +377,53 @@ def test_event_driven_momentum_blocks_extended_hours_and_exhausted_spikes_by_def
     assert [i.symbol for i in after_intents if i.side == "buy"] == []
     assert [i.symbol for i in after_intents if i.side == "sell"] == ["WINR"]
     assert "event_take_profit" in after_intents[0].rationale_summary
+
+
+def test_rs_rotation_unbounded_entry_top_n_zero_scales_beyond_five_leaders() -> None:
+    from trading_algorithms.config_schema import validate_strategy_config
+    from trading_algorithms.strategies.relative_strength_rotation import RelativeStrengthRotationStrategy
+
+    val = validate_strategy_config({"entry_top_n": 0, "exit_rank_threshold": 12}, strategy_id="relative_strength_rotation")
+    assert val.valid, val.errors
+
+    syms = ["NVDA", "AVGO", "META", "PLTR", "MSFT", "AMZN", "GOOGL", "AAPL"]
+    md = {"SPY": _bars(500.0, n=65)}
+    for idx, sym in enumerate(syms):
+        # Create upward trending bars so RS > 0 and above SMA20
+        base = 80.0 + idx * 5.0
+        md[sym] = [
+            OHLCVBar(
+                date=b.date,
+                open=round(base + i * 0.9, 2),
+                high=round(base + i * 0.9 + 1.0, 2),
+                low=round(base + i * 0.9 - 0.5, 2),
+                close=round(base + i * 0.9, 2),
+                volume=3_000_000.0,
+            )
+            for i, b in enumerate(md["SPY"])
+        ]
+    as_of = md["SPY"][-1].date
+    pf = PortfolioState(
+        as_of=as_of,
+        cash_usd=20_000.0,
+        buying_power_usd=20_000.0,
+        holdings_value_usd=0.0,
+        total_equity_usd=20_000.0,
+    )
+    rs = RelativeStrengthRotationStrategy(
+        params={
+            "enabled": True,
+            "universe": syms,
+            "entry_top_n": 0,
+            "exit_rank_threshold": 12,
+            "position_size_pct": 0.12,
+            "min_slot_usd": 600.0,
+            "capital_allocation_pct": 1.0,
+        }
+    )
+    buys = [i for i in rs.generate_signals(as_of, md, pf) if i.side == "buy"]
+    # Unbounded entry_top_n=0 allows > 6 qualifying leaders when capital & min_slot_usd permit
+    assert len(buys) >= 7
+
 
 

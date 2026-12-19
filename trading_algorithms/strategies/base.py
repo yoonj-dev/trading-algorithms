@@ -100,6 +100,32 @@ def deep_merge_params(base: dict[str, Any], overrides: dict[str, Any] | None) ->
     return merged
 
 
+def resolve_available_slots(
+    raw_max_positions: Any,
+    occupied_count: int,
+    *,
+    regime_scale: float = 1.0,
+) -> tuple[int | None, int | None]:
+    """Resolve `(eff_max_positions, available_slots)` where `<= 0` or `None` means unbounded count.
+
+    When `raw_max_positions` is `None` or `<= 0`, numeric stock-count limits are disabled and
+    entries are governed purely by capital allocation, single-position/sector/bucket caps, and
+    minimum order/slot notional floors.
+    """
+    if raw_max_positions is None or isinstance(raw_max_positions, bool):
+        return None, None
+    try:
+        max_pos = int(raw_max_positions)
+    except (TypeError, ValueError):
+        return None, None
+    if max_pos <= 0:
+        return None, None
+    scale = float(regime_scale) if (math.isfinite(float(regime_scale)) and float(regime_scale) > 0) else 1.0
+    eff_max = max(1, int(math.floor(max_pos * scale + (0.45 if max_pos <= 2 else 1e-9))))
+    avail = max(0, eff_max - max(0, int(occupied_count)))
+    return eff_max, avail
+
+
 def bars_up_to(bars: list[OHLCVBar] | None, as_of: str) -> list[OHLCVBar]:
     """Filter bars to point-in-time availability <= as_of and ensure ascending chronological order.
 

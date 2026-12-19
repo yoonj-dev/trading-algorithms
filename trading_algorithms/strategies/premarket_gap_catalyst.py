@@ -27,6 +27,7 @@ from trading_algorithms.strategies.base import (
     calc_atr,
     count_trading_days_since,
     record_diagnostic,
+    resolve_available_slots,
 )
 from trading_algorithms.universe import CROSS_SECTOR_LIQUID_SEED
 
@@ -68,7 +69,7 @@ class PreMarketGapCatalystStrategy(BaseStrategy):
         "capital_allocation_pct": 0.05,
         "priority": 16,
         "risk_budget_pct": 1.2,
-        "max_positions": 2,
+        "max_positions": 0,
         "position_size_pct": 0.50,
         "entry_start_et": "07:00",
         "entry_end_et": "09:20",
@@ -125,7 +126,7 @@ class PreMarketGapCatalystStrategy(BaseStrategy):
         trail_pct = max(1.0, float(params.get("trailing_stop_pct", 3.5)))
         trail_act_pct = max(1.0, float(params.get("trailing_activation_pct", 3.0)))
         max_hold = max(1, int(params.get("max_holding_days", 3)))
-        max_positions = max(1, int(params.get("max_positions", 2)))
+        raw_max_positions = params.get("max_positions", 0)
         pos_size_pct = max(0.10, min(1.0, float(params.get("position_size_pct", 0.50))))
         min_gap = float(params.get("min_gap_pct", 2.0))
         max_gap = float(params.get("max_gap_pct", 8.0))
@@ -230,8 +231,8 @@ class PreMarketGapCatalystStrategy(BaseStrategy):
             for s, p in portfolio.positions.items()
             if float(p.qty) > 0 and s not in exited and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
-        available_slots = max(0, max_positions - owned_count)
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         # 3) Assemble candidate universe (liquid seed + top_picks + positive why-stock)
@@ -361,7 +362,7 @@ class PreMarketGapCatalystStrategy(BaseStrategy):
         scored.sort(key=lambda x: (-x["score"], x["symbol"]))
         buy_intents: list[OrderIntent] = []
 
-        for cand in scored[:available_slots]:
+        for cand in (scored if available_slots is None else scored[:available_slots]):
             px = cand["price"]
             alloc_usd = min(allocated_equity * pos_size_pct * regime.size_multiplier, projected_bp)
             qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))

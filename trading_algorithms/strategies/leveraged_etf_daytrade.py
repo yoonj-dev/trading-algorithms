@@ -14,7 +14,13 @@ from typing import Any
 from trading_algorithms.data_quality import validate_live_quote
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
-from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_atr, record_diagnostic
+from trading_algorithms.strategies.base import (
+    BaseStrategy,
+    bars_up_to,
+    calc_atr,
+    record_diagnostic,
+    resolve_available_slots,
+)
 from trading_algorithms.universe import compute_rvol, is_inverse_etf, is_leveraged_etf
 
 LEVERAGED_DAYTRADE_MAX_CAP: float = 0.05
@@ -50,7 +56,7 @@ class LeveragedEtfDaytradeStrategy(BaseStrategy):
         "leveraged_sleeve_target_pct": 0.05,
         "max_leveraged_exposure_pct": 0.15,
         "universe": ["TQQQ", "UPRO", "SOXL"],
-        "max_positions": 1,
+        "max_positions": 0,
         "position_size_pct": 1.0,
         "cooldown_days": 0,
         "allow_extended_entries": False,
@@ -83,7 +89,7 @@ class LeveragedEtfDaytradeStrategy(BaseStrategy):
     ) -> list[OrderIntent]:
         params = self.params
         universe = [str(s).strip().upper() for s in (params.get("universe") or ["TQQQ", "UPRO", "SOXL"]) if str(s).strip()]
-        max_positions = max(1, int(params.get("max_positions", 1)))
+        raw_max_positions = params.get("max_positions", 0)
         pos_size_pct = max(0.10, min(1.0, float(params.get("position_size_pct", 1.0))))
         entry_cutoff_mins = int(params.get("entry_cutoff_minutes_before_close", 45))
         flatten_mins = int(params.get("flatten_minutes_before_close", 15))
@@ -255,13 +261,13 @@ class LeveragedEtfDaytradeStrategy(BaseStrategy):
                 if is_leveraged_etf(psu) or is_inverse_etf(psu):
                     total_lev_used_usd += float(po.remaining_notional_usd)
 
-        available_slots = max(0, max_positions - owned_count)
+        _eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
         rem_sleeve_usd = max(0.0, sleeve_cap_usd - own_used_usd)
         rem_unified_lev_usd = max(0.0, unified_lev_cap_usd - total_lev_used_usd)
         projected_bp = self.effective_buying_power(portfolio)
         deployable_usd = min(rem_sleeve_usd, rem_unified_lev_usd, projected_bp)
 
-        if available_slots <= 0 or deployable_usd < min_order_usd:
+        if (available_slots is not None and available_slots <= 0) or deployable_usd < min_order_usd:
             record_diagnostic(
                 context,
                 self.strategy_id,
@@ -376,9 +382,14 @@ class LeveragedEtfDaytradeStrategy(BaseStrategy):
         scored.sort(key=lambda x: (-x["score"], x["symbol"]))
         buffer_rate = 0.0020
         buy_intents: list[OrderIntent] = []
-        per_slot_cap = deployable_usd * pos_size_pct / max(1, available_slots)
+        per_slot_cap = (
+            deployable_usd * pos_size_pct
+            if available_slots is None
+            else (deployable_usd * pos_size_pct / max(1, available_slots))
+        )
+        cand_iter = scored if available_slots is None else scored[:available_slots]
 
-        for cand in scored[:available_slots]:
+        for cand in cand_iter:
             px = cand["price"]
             alloc_usd = min(deployable_usd, per_slot_cap * min(1.0, max(0.75, float(regime.size_multiplier or 1.0))))
             qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))

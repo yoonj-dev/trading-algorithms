@@ -96,8 +96,14 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
     ) -> list[OrderIntent]:
         params = self.params
         universe = [str(s).strip().upper() for s in (params.get("universe") or CROSS_SECTOR_LIQUID_SEED) if str(s).strip()]
-        entry_top_n = max(1, min(6, int(params.get("entry_top_n", 4))))
-        exit_rank_th = max(entry_top_n + 1, int(params.get("exit_rank_threshold", 8)))
+        raw_entry_top_n = params.get("entry_top_n", 4)
+        unbounded_top_n = raw_entry_top_n is None or int(raw_entry_top_n) <= 0
+        entry_top_n = 0 if unbounded_top_n else max(1, min(50, int(raw_entry_top_n)))
+        exit_rank_th = (
+            max(6, int(params.get("exit_rank_threshold", 12)))
+            if unbounded_top_n
+            else max(entry_top_n + 1, int(params.get("exit_rank_threshold", 8)))
+        )
         min_delta = max(0.0, float(params.get("min_rotation_score_delta", 6.0)))
         min_hold = max(0, int(params.get("min_holding_days", 3)))
         max_hold = max(min_hold + 1, int(params.get("max_holding_days", 20)))
@@ -300,7 +306,7 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
                     reasons.append(f"rank_drop({cur_rank}>{exit_rank_th})")
                 elif info and not info["above_sma20"] and info["rs20"] < 0:
                     reasons.append("trend_and_rs_breakdown")
-                elif hold_days >= max_hold and cur_rank > entry_top_n:
+                elif hold_days >= max_hold and cur_rank > (max(5, exit_rank_th // 2) if unbounded_top_n else entry_top_n):
                     reasons.append(f"max_hold_rotate({hold_days}d, rank={cur_rank})")
 
             if reasons:
@@ -359,29 +365,40 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             s.strip().upper() for s, p in portfolio.positions.items()
             if math.isfinite(float(p.qty)) and float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         }
-        # Dynamic slot concentration for smaller accounts to avoid integer-share starvation (H2)
-        eff_top_n = entry_top_n
-        if min_slot_usd > 0 and (allocated_equity / float(entry_top_n)) < min_slot_usd:
-            eff_top_n = max(1, min(entry_top_n, int(allocated_equity // min_slot_usd)))
-        available_slots = max(0, eff_top_n - len(owned_held))
         allow_topup = bool(params.get("allow_deposit_topup", True))
         topup_deficit_ratio = max(0.15, min(0.85, float(params.get("topup_min_deficit_ratio", 0.40))))
-        if available_slots <= 0 and not allow_topup:
-            return sell_intents
+        if unbounded_top_n:
+            pos_size_pct = max(0.05, min(0.50, float(params.get("position_size_pct", 0.18))))
+            slot_weight = pos_size_pct * regime.size_multiplier
+            if not math.isfinite(slot_weight) or slot_weight <= 0:
+                return sell_intents
+            target_slot_usd = max(min_slot_usd, allocated_equity * slot_weight)
+            available_slots: int | None = None
+            topup_rank_cap = max(6, exit_rank_th // 2)
+            pool_limit = len(ranked)
+        else:
+            # Dynamic slot concentration for smaller accounts to avoid integer-share starvation (H2)
+            eff_top_n = entry_top_n
+            if min_slot_usd > 0 and (allocated_equity / float(entry_top_n)) < min_slot_usd:
+                eff_top_n = max(1, min(entry_top_n, int(allocated_equity // min_slot_usd)))
+            available_slots = max(0, eff_top_n - len(owned_held))
+            if available_slots <= 0 and not allow_topup:
+                return sell_intents
+            slot_weight = (1.0 / float(eff_top_n)) * regime.size_multiplier
+            if not math.isfinite(slot_weight) or slot_weight <= 0:
+                return sell_intents
+            target_slot_usd = allocated_equity * slot_weight
+            topup_rank_cap = eff_top_n
+            pool_limit = max(eff_top_n, entry_top_n * 2)
 
-        slot_weight = (1.0 / float(eff_top_n)) * regime.size_multiplier
-        if not math.isfinite(slot_weight) or slot_weight <= 0:
-            return sell_intents
-        target_slot_usd = allocated_equity * slot_weight
         buy_intents: list[OrderIntent] = []
         new_slots_used = 0
-        pool_limit = max(eff_top_n, entry_top_n * 2)
         for cand in ranked[:pool_limit]:
             sym = cand["symbol"]
             is_topup = sym in owned_held
-            if not is_topup and new_slots_used >= available_slots:
+            if not is_topup and available_slots is not None and new_slots_used >= available_slots:
                 continue
-            if is_topup and (not allow_topup or rank_by_sym.get(sym, 999) > eff_top_n):
+            if is_topup and (not allow_topup or rank_by_sym.get(sym, 999) > topup_rank_cap):
                 continue
             if sym in exited or self.has_pending_order_for(portfolio, sym):
                 continue
@@ -412,7 +429,8 @@ class RelativeStrengthRotationStrategy(BaseStrategy):
             if not math.isfinite(qty) or qty < 1.0:
                 continue
             notional = qty * px
-            if not math.isfinite(notional) or notional < min_order_usd:
+            eff_min_buy_usd = max(min_order_usd, min_slot_usd * 0.5) if (unbounded_top_n and not is_topup) else min_order_usd
+            if not math.isfinite(notional) or notional < eff_min_buy_usd:
                 continue
             projected_bp = max(0.0, projected_bp - qty * px * (1.0 + buffer_rate))
             if not is_topup:

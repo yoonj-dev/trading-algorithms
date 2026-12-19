@@ -52,6 +52,7 @@ from trading_algorithms.strategies.base import (
     calc_atr,
     calc_return_pct,
     calc_sma,
+    resolve_available_slots,
     round_us_tick,
 )
 from trading_algorithms.universe import (
@@ -521,9 +522,6 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             if not ok_cov:
                 return sell_intents
 
-        base_max_pos = max(1, int(params.get("max_positions", 5)))
-        eff_max_pos = max(1, int(math.floor(base_max_pos * regime.max_positions_scale + 1e-9)))
-
         active_held = {
             s.strip().upper()
             for s, pos in portfolio.positions.items()
@@ -531,8 +529,12 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
             and (not use_unsettled_sell or s.strip().upper() not in exited_symbols)
         }
         occupied_slots = active_held | pending_buys
-        available_slots = max(0, eff_max_pos - len(occupied_slots))
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(
+            params.get("max_positions", 5),
+            len(occupied_slots),
+            regime_scale=regime.max_positions_scale,
+        )
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         raw_pool: list[str] = []
@@ -803,7 +805,7 @@ class IntradayMarketReactiveStrategy(BaseStrategy):
 
         buy_intents: list[OrderIntent] = []
         for cand in scored_candidates:
-            if len(buy_intents) >= available_slots:
+            if available_slots is not None and len(buy_intents) >= available_slots:
                 break
             sym = cand["symbol"]
             price = float(cand["price"])

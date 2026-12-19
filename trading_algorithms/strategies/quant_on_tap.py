@@ -20,7 +20,7 @@ class QuantOnTapStrategy(OnTapQuantPicksStrategy):
     default_params: dict[str, Any] = {
         **OnTapQuantPicksStrategy.default_params,
         "enabled": False,
-        "max_positions": 2,
+        "max_positions": 0,
         "position_size_pct": 0.50,
         "min_slot_ratio": 0.30,
         "use_smart_money_bonus": False,

@@ -22,6 +22,7 @@ from trading_algorithms.strategies.base import (
     calc_atr,
     count_trading_days_since,
     record_diagnostic,
+    resolve_available_slots,
 )
 from trading_algorithms.universe import compute_rvol
 
@@ -50,7 +51,7 @@ class EventDrivenMomentumStrategy(BaseStrategy):
     default_params: dict[str, Any] = {
         "enabled": False,
         "capital_allocation_pct": 0.12,
-        "max_positions": 3,
+        "max_positions": 0,
         "position_size_pct": 0.30,
         "min_event_score": 70.0,
         "min_credibility": 0.70,
@@ -97,7 +98,7 @@ class EventDrivenMomentumStrategy(BaseStrategy):
         atr_stop_mult = float(params.get("atr_stop_mult", 1.6))
         trail_pct = float(params.get("trailing_stop_pct", 2.5))
         max_hold = max(1, int(params.get("max_holding_days", 5)))
-        max_positions = max(1, int(params.get("max_positions", 3)))
+        raw_max_positions = params.get("max_positions", 0)
         pos_size_pct = max(0.05, float(params.get("position_size_pct", 0.30)))
         max_spread = float(params.get("max_spread_bps", 40.0))
         max_q_age = float(params.get("max_quote_age_seconds", 180.0))
@@ -182,8 +183,8 @@ class EventDrivenMomentumStrategy(BaseStrategy):
             1 for s, p in portfolio.positions.items()
             if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
-        available_slots = max(0, max_positions - owned_count)
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         now_dt = parse_iso_utc(context.fetched_at) if (context and context.fetched_at) else None
@@ -295,7 +296,7 @@ class EventDrivenMomentumStrategy(BaseStrategy):
         candidates_diag = [{"symbol": c["symbol"], "score": c["score"], "event_type": c["event_type"], "day_chg": c["day_chg"]} for c in scored]
 
         buy_intents: list[OrderIntent] = []
-        for cand in scored[:available_slots]:
+        for cand in (scored if available_slots is None else scored[:available_slots]):
             px = cand["price"]
             alloc_usd = min(allocated_equity * pos_size_pct * regime.size_multiplier, projected_bp)
             qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))

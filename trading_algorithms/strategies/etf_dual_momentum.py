@@ -240,7 +240,8 @@ class ETFDualMomentumStrategy(BaseStrategy):
             return []
 
         safe_asset = str(params.get("safe_asset") or "SGOV").strip().upper()
-        top_n = max(1, int(params.get("top_n", 3)))
+        raw_top_n = params.get("top_n", 3)
+        top_n = 0 if (raw_top_n is None or int(raw_top_n) <= 0) else max(1, int(raw_top_n))
         eval_frequency = str(params.get("eval_frequency") or "monthly")
         raw_weights = dict(params.get("momentum_weights") or {"63": 0.34, "126": 0.33, "252": 0.33})
         min_history_bars = max(2, int(params.get("min_history_bars", 63)))
@@ -484,7 +485,7 @@ class ETFDualMomentumStrategy(BaseStrategy):
                     continue
                 selected.append(item)
                 group_counts[grp] = group_counts.get(grp, 0) + 1
-                if len(selected) >= top_n:
+                if top_n > 0 and len(selected) >= top_n:
                     break
 
             if selected:

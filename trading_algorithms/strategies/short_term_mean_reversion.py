@@ -23,6 +23,7 @@ from trading_algorithms.strategies.base import (
     calc_sma,
     count_trading_days_since,
     record_diagnostic,
+    resolve_available_slots,
 )
 from trading_algorithms.universe import CROSS_SECTOR_LIQUID_SEED, compute_avg_dollar_volume, get_gics_sector
 
@@ -83,7 +84,7 @@ class ShortTermMeanReversionStrategy(BaseStrategy):
         hard_stop_pct = max(1.0, float(params.get("hard_stop_pct", 4.0)))
         atr_stop_mult = float(params.get("atr_stop_mult", 1.5))
         max_hold_days = max(1, int(params.get("max_holding_days", 5)))
-        max_positions = max(1, int(params.get("max_positions", 3)))
+        raw_max_positions = params.get("max_positions", 3)
         pos_size_pct = max(0.05, float(params.get("position_size_pct", 0.30)))
         max_spread = float(params.get("max_spread_bps", 40.0))
         max_q_age = float(params.get("max_quote_age_seconds", 180.0))
@@ -167,8 +168,8 @@ class ShortTermMeanReversionStrategy(BaseStrategy):
             1 for s, p in portfolio.positions.items()
             if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
-        available_slots = max(0, max_positions - owned_count)
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         spy_bars = bars_up_to(market_data.get("SPY"), as_of)
@@ -259,7 +260,7 @@ class ShortTermMeanReversionStrategy(BaseStrategy):
 
         scored.sort(key=lambda x: (-x["score"], x["symbol"]))
         buy_intents: list[OrderIntent] = []
-        for cand in scored[:available_slots]:
+        for cand in (scored if available_slots is None else scored[:available_slots]):
             px = cand["price"]
             alloc_usd = min(allocated_equity * pos_size_pct * max(0.5, regime.size_multiplier), projected_bp)
             qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))

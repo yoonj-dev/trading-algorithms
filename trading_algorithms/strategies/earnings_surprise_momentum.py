@@ -20,6 +20,7 @@ from trading_algorithms.strategies.base import (
     calc_sma,
     count_trading_days_since,
     record_diagnostic,
+    resolve_available_slots,
 )
 from trading_algorithms.universe import compute_rvol
 
@@ -109,7 +110,7 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
         min_rs = float(params.get("min_rs_vs_spy_pct", 1.0))
         max_chase = float(params.get("max_from_open_chase_pct", 6.0))
         min_close_loc = float(params.get("min_stabilization_close_loc", 0.50))
-        max_positions = max(1, int(params.get("max_positions", 4)))
+        raw_max_positions = params.get("max_positions", 4)
         pos_size_pct = max(0.05, float(params.get("position_size_pct", 0.25)))
         max_spread = float(params.get("max_spread_bps", 40.0))
         max_q_age = float(params.get("max_quote_age_seconds", 180.0))
@@ -198,8 +199,8 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
             1 for s, p in portfolio.positions.items()
             if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
-        available_slots = max(0, max_positions - owned_count)
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         spy_metrics = compute_intraday_metrics("SPY", as_of, market_data, context)
@@ -306,7 +307,7 @@ class EarningsSurpriseMomentumStrategy(BaseStrategy):
 
         scored.sort(key=lambda x: (-x["score"], x["symbol"]))
         buy_intents: list[OrderIntent] = []
-        for cand in scored[:available_slots]:
+        for cand in (scored if available_slots is None else scored[:available_slots]):
             px = cand["price"]
             alloc_usd = min(allocated_equity * pos_size_pct * regime.size_multiplier, projected_bp)
             qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))

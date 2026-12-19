@@ -13,7 +13,13 @@ from typing import Any
 from trading_algorithms.data_quality import validate_live_quote
 from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
 from trading_algorithms.regime import compute_intraday_metrics, evaluate_market_regime
-from trading_algorithms.strategies.base import BaseStrategy, bars_up_to, calc_atr, record_diagnostic
+from trading_algorithms.strategies.base import (
+    BaseStrategy,
+    bars_up_to,
+    calc_atr,
+    record_diagnostic,
+    resolve_available_slots,
+)
 from trading_algorithms.universe import compute_rvol, get_gics_sector
 
 
@@ -73,7 +79,7 @@ class OpeningRangeBreakoutStrategy(BaseStrategy):
         max_q_age = float(params.get("max_quote_age_seconds", 120.0))
         trail_pct = float(params.get("trailing_stop_pct", 1.5))
         flatten_mins = int(params.get("flatten_minutes_before_close", 15))
-        max_positions = max(1, int(params.get("max_positions", 3)))
+        raw_max_positions = params.get("max_positions", 3)
         pos_size_pct = max(0.05, float(params.get("position_size_pct", 0.30)))
         exec_mode = str(getattr(context, "execution_mode", "backtest") or "backtest").strip().lower()
         is_live_or_paper = exec_mode in ("live", "paper")
@@ -156,8 +162,8 @@ class OpeningRangeBreakoutStrategy(BaseStrategy):
             1 for s, p in portfolio.positions.items()
             if float(p.qty) > 0 and self.is_owned_by_strategy(p.owner_strategy_id, context=context)
         )
-        available_slots = max(0, max_positions - owned_count)
-        if available_slots <= 0:
+        _eff_max_pos, available_slots = resolve_available_slots(raw_max_positions, owned_count)
+        if available_slots is not None and available_slots <= 0:
             return sell_intents
 
         spy_chg = float(compute_intraday_metrics("SPY", as_of, market_data, context)["change_pct"] or 0.0)
@@ -240,7 +246,7 @@ class OpeningRangeBreakoutStrategy(BaseStrategy):
 
         scored.sort(key=lambda x: (-x["score"], x["symbol"]))
         buy_intents: list[OrderIntent] = []
-        for cand in scored[:available_slots]:
+        for cand in (scored if available_slots is None else scored[:available_slots]):
             px = cand["price"]
             alloc_usd = min(allocated_equity * pos_size_pct * regime.size_multiplier, projected_bp)
             qty = float(math.floor(alloc_usd / (px * (1.0 + buffer_rate))))
