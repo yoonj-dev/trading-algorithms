@@ -6,8 +6,14 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState
-from trading_algorithms.strategies.base import BaseStrategy, bars_up_to
+from trading_algorithms.models import MarketContext, OHLCVBar, OrderIntent, PortfolioState, Position
+from trading_algorithms.strategies.base import (
+    BaseStrategy,
+    bars_up_to,
+    calc_return_pct,
+    calc_sma,
+    count_trading_days_since,
+)
 from trading_algorithms.universe import (
     ETF_UNDERLYING_GROUP_MAP,
     SECTOR_ETFS,
@@ -491,6 +497,82 @@ class CoordinationReport:
     target_gross_exposure_pct: float = 0.95
     risk_bucket_caps_pct: dict[str, float] = field(default_factory=dict)
     risk_bucket_used_usd: dict[str, float] = field(default_factory=dict)
+    opportunity_swaps: list[dict[str, Any]] = field(default_factory=list)
+
+
+def evaluate_position_retention_score(
+    pos: Position,
+    as_of: str,
+    market_data: dict[str, list[OHLCVBar]],
+    spy_ret10: float | None = None,
+) -> tuple[float, float, int | None, bool | None]:
+    """Score an existing held position's retention strength in [0.05, 0.95] (lower = weaker / more stagnant).
+
+    Returns (retention_score, unrealized_pnl_pct, holding_days, above_sma20).
+    """
+    sym = str(pos.symbol or "").strip().upper()
+    avg_px = float(pos.avg_price or 0.0)
+    cur_px = float(pos.current_price or avg_px or 0.0)
+    pnl_pct = ((cur_px - avg_px) / avg_px) * 100.0 if (avg_px > 0 and cur_px > 0) else 0.0
+
+    bars = [b for b in bars_up_to(market_data.get(sym), as_of) if math.isfinite(b.close) and b.close > 0]
+    sma20 = calc_sma(bars, 20) if len(bars) >= 20 else None
+    above_sma20: bool | None = (cur_px >= sma20) if (sma20 is not None and math.isfinite(sma20) and cur_px > 0) else None
+    ret5 = calc_return_pct(bars, 5) if len(bars) >= 6 else None
+    ret10 = calc_return_pct(bars, 10) if len(bars) >= 11 else None
+
+    hold_days: int | None = None
+    if pos.entry_date:
+        if bars:
+            hold_days = count_trading_days_since(bars, pos.entry_date, as_of)
+        else:
+            try:
+                import datetime as _dt
+
+                d0 = _dt.date.fromisoformat(str(pos.entry_date)[:10])
+                d1 = _dt.date.fromisoformat(str(as_of)[:10])
+                hold_days = max(0, (d1 - d0).days)
+            except ValueError:
+                hold_days = None
+
+    score = 0.50
+    if pnl_pct <= -3.0:
+        score -= 0.22
+    elif pnl_pct <= -1.0:
+        score -= 0.14
+    elif pnl_pct < 0.0:
+        score -= 0.08
+    elif pnl_pct < 1.5:
+        score -= 0.04
+    elif pnl_pct >= 3.0:
+        score += 0.18
+    else:
+        score += 0.05
+
+    if above_sma20 is True:
+        score += 0.12
+    elif above_sma20 is False:
+        score -= 0.12
+
+    if ret5 is not None and math.isfinite(ret5):
+        if ret5 <= -2.0:
+            score -= 0.10
+        elif ret5 < 0.0:
+            score -= 0.05
+        elif ret5 >= 2.0:
+            score += 0.08
+
+    if ret10 is not None and spy_ret10 is not None and math.isfinite(ret10) and math.isfinite(spy_ret10):
+        rs10 = ret10 - spy_ret10
+        if rs10 <= -2.0:
+            score -= 0.08
+        elif rs10 >= 2.0:
+            score += 0.06
+
+    if hold_days is not None and hold_days >= 10 and pnl_pct < 2.0:
+        score -= 0.08
+
+    return round(max(0.05, min(0.95, score)), 4), round(pnl_pct, 2), hold_days, above_sma20
 
 
 class PortfolioCoordinator:
@@ -541,6 +623,14 @@ class PortfolioCoordinator:
         soft_bucket_flex_pct: float = 0.05,
         soft_strategy_flex_pct: float = 0.025,
         enable_smart_diversification_bonus: bool = False,
+        enable_opportunity_swap: bool = False,
+        swap_min_new_signal_score: float = 0.72,
+        swap_min_score_gap: float = 0.18,
+        swap_min_holding_days: int = 3,
+        swap_protect_winner_pct: float = 3.0,
+        swap_max_per_cycle: int = 2,
+        swap_max_turnover_pct: float = 0.15,
+        swap_partial_threshold_mult: float = 1.8,
     ) -> None:
         self.slots = sorted(slots, key=lambda s: (s.priority, s.strategy.strategy_id))
         self.max_portfolio_open_risk_pct = float(max_portfolio_open_risk_pct)
@@ -596,6 +686,14 @@ class PortfolioCoordinator:
         self.soft_bucket_flex_pct = max(0.0, min(0.10, float(soft_bucket_flex_pct)))
         self.soft_strategy_flex_pct = max(0.0, min(0.06, float(soft_strategy_flex_pct)))
         self.enable_smart_diversification_bonus = bool(enable_smart_diversification_bonus)
+        self.enable_opportunity_swap = bool(enable_opportunity_swap)
+        self.swap_min_new_signal_score = max(0.50, min(0.98, float(swap_min_new_signal_score)))
+        self.swap_min_score_gap = max(0.05, min(0.60, float(swap_min_score_gap)))
+        self.swap_min_holding_days = max(0, int(swap_min_holding_days))
+        self.swap_protect_winner_pct = max(0.5, float(swap_protect_winner_pct))
+        self.swap_max_per_cycle = max(0, int(swap_max_per_cycle))
+        self.swap_max_turnover_pct = max(0.0, min(0.50, float(swap_max_turnover_pct)))
+        self.swap_partial_threshold_mult = max(1.1, float(swap_partial_threshold_mult))
 
     def _pass1_virtual_allocation_pct(self, slot: StrategySlot) -> float:
         """Determine the sizing equity base (`capital_allocation_pct`) shown to a strategy during signal generation."""
@@ -835,6 +933,8 @@ class PortfolioCoordinator:
 
         tech_overlap_used = float(snap.tech_overlap_effective_usd)
         bought_underlying_groups: set[str] = set()
+        # Pass 3: evaluate BUY intents against shared-pool / risk-bucket / concentration caps
+        swap_blocked_buys: list[tuple[OrderIntent, float, float, str]] = []
         bought_symbols: set[str] = set()
         bought_issuers: set[str] = set()
 
@@ -1164,7 +1264,10 @@ class PortfolioCoordinator:
             violated = [(room, reason) for room, reason in cap_checks if notional > room + 1e-6]
             if violated:
                 if not self.resize_to_caps:
-                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": violated[0][1]})
+                    block_reason = violated[0][1]
+                    report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": block_reason})
+                    if block_reason == "BP_OR_GROSS_CAP" and sig_score_val >= self.swap_min_new_signal_score:
+                        swap_blocked_buys.append((intent, sig_score_val, max(0.0, notional - violated[0][0]), block_reason))
                     continue
                 tightest_room, tightest_reason = min(violated, key=lambda x: x[0])
                 clamped_qty = float(math.floor((max(0.0, tightest_room) + 1e-6) / px))
@@ -1177,6 +1280,8 @@ class PortfolioCoordinator:
                     eff_min_resized_usd = max(eff_min_resized_usd, equity * q_cap_pct * 0.30)
                 if clamped_qty < 1.0 or clamped_qty * px < eff_min_resized_usd:
                     report.rejected_intents.append({"symbol": sym, "strategy_id": sid, "reason": tightest_reason})
+                    if tightest_reason == "BP_OR_GROSS_CAP" and sig_score_val >= self.swap_min_new_signal_score:
+                        swap_blocked_buys.append((intent, sig_score_val, max(0.0, notional - max(0.0, tightest_room)), tightest_reason))
                     continue
                 intent.qty = clamped_qty
                 notional = clamped_qty * px
@@ -1230,6 +1335,151 @@ class PortfolioCoordinator:
                 sub_used[sub] = sub_used.get(sub, 0.0) + eff_notional
             if sg and not (is_lev and self.exempt_leveraged_from_sector_caps):
                 smart_used[sg] = smart_used.get(sg, 0.0) + eff_notional
+
+        # Pass 4 (Option A): Dynamic Opportunity-Cost Cross-Selling (stagnant/weak holdings only; protects uptrend winners)
+        if self.enable_opportunity_swap and swap_blocked_buys and equity > 0 and self.swap_max_per_cycle > 0:
+            spy_bars = [b for b in bars_up_to(market_data.get("SPY"), as_of) if math.isfinite(b.close) and b.close > 0]
+            spy_ret10 = calc_return_pct(spy_bars, 10) if len(spy_bars) >= 11 else None
+            max_turnover_usd = equity * self.swap_max_turnover_pct
+            swap_turnover_usd = 0.0
+            swaps_done = 0
+
+            for buy_intent, buy_score, needed_usd, block_reason in sorted(
+                swap_blocked_buys, key=lambda x: (-x[1], -x[2])
+            ):
+                if swaps_done >= self.swap_max_per_cycle or swap_turnover_usd >= max_turnover_usd:
+                    break
+                if needed_usd <= 0:
+                    continue
+                new_sym = buy_intent.symbol.strip().upper()
+                new_issuer = get_canonical_issuer(new_sym)
+                new_sg = get_smart_group(new_sym)
+                new_ig = get_industry_group(new_sym)
+
+                # Build eligible swap candidates: Tier 0 (cash parking ETFs) then Tier 1 (weak/stagnant holdings)
+                candidates: list[tuple[int, float, float, str, Position, float, int | None, bool | None, float]] = []
+                for pos_sym_raw, pos in portfolio.positions.items():
+                    pos_sym = pos_sym_raw.strip().upper()
+                    if not pos_sym or pos_sym in sold_symbols or pos_sym in pending_sell_syms:
+                        continue
+                    if get_canonical_issuer(pos_sym) == new_issuer:
+                        continue
+                    sellable = float(math.floor(max(0.0, float(pos.sellable_qty))))
+                    cur_px = float(pos.current_price or pos.avg_price or 0.0)
+                    if sellable < 1.0 or cur_px <= 0.0:
+                        continue
+                    pos_mv = sellable * cur_px
+                    if pos_mv < self.min_order_usd:
+                        continue
+
+                    if is_cash_parking_etf(pos_sym):
+                        candidates.append((0, 0.0, 0.0, pos_sym, pos, 0.0, None, None, buy_score))
+                        continue
+
+                    ret_score, pnl_pct, hold_days, above_sma20 = evaluate_position_retention_score(
+                        pos, as_of, market_data, spy_ret10=spy_ret10
+                    )
+                    # Option A Guard 1: minimum holding period
+                    if hold_days is not None and hold_days < self.swap_min_holding_days:
+                        continue
+                    # Option A Guard 2: protect rising winners (+3% or healthy uptrend >= +2% above SMA20)
+                    if pnl_pct >= self.swap_protect_winner_pct and (above_sma20 is True or above_sma20 is None):
+                        continue
+                    if pnl_pct >= 2.0 and above_sma20 is True:
+                        continue
+                    # Option A Guard 3: minimum conviction/opportunity gap hurdle
+                    gap = buy_score - ret_score
+                    if gap < self.swap_min_score_gap:
+                        continue
+
+                    # Slight tie-break priority if freeing concentration in the same smart group / industry group
+                    rank_score = ret_score
+                    if (new_sg and get_smart_group(pos_sym) == new_sg) or (new_ig and get_industry_group(pos_sym) == new_ig):
+                        rank_score -= 0.04
+                    candidates.append((1, rank_score, ret_score, pos_sym, pos, pnl_pct, hold_days, above_sma20, gap))
+
+                candidates.sort(key=lambda c: (c[0], c[1], c[5]))
+                freed_usd = 0.0
+                for tier, _rk, ret_score, cand_sym, pos, pnl_pct, hold_days, above_sma20, gap in candidates:
+                    if swaps_done >= self.swap_max_per_cycle or swap_turnover_usd >= max_turnover_usd:
+                        break
+                    if freed_usd >= needed_usd:
+                        break
+                    cur_px = float(pos.current_price or pos.avg_price or 0.0)
+                    sellable = float(math.floor(max(0.0, float(pos.sellable_qty))))
+                    pos_mv = sellable * cur_px
+                    rem_turnover = max(0.0, max_turnover_usd - swap_turnover_usd)
+                    if pos_mv > rem_turnover and tier != 0:
+                        # Fit within daily turnover cap if partial leaves viable remainder
+                        cap_qty = float(math.floor(rem_turnover / cur_px))
+                        if cap_qty < 1.0 or cap_qty * cur_px < self.min_order_usd:
+                            continue
+                        sell_qty = cap_qty
+                    elif pos_mv > (needed_usd - freed_usd) * self.swap_partial_threshold_mult:
+                        partial_qty = float(math.ceil((needed_usd - freed_usd) / cur_px))
+                        if partial_qty < sellable and (sellable - partial_qty) * cur_px >= self.min_order_usd:
+                            sell_qty = partial_qty
+                        else:
+                            sell_qty = sellable
+                    else:
+                        sell_qty = sellable
+
+                    sell_notional = sell_qty * cur_px
+                    if sell_qty < 1.0 or sell_notional < self.min_order_usd:
+                        continue
+
+                    owner_sid = str(pos.owner_strategy_id or buy_intent.strategy_id or "portfolio_coordinator").strip()
+                    swap_sell = OrderIntent(
+                        strategy_id=owner_sid,
+                        symbol=cand_sym,
+                        exchange=str(pos.exchange or "NASD"),
+                        side="sell",
+                        qty=sell_qty,
+                        order_type="limit",
+                        limit_price=round(cur_px, 4),
+                        confidence=round(buy_score, 4),
+                        is_risk_reducing=True,
+                        rationale_summary=(
+                            f"Opportunity swap ({block_reason}): sell {cand_sym} "
+                            f"(pnl={pnl_pct:+.1f}%, ret={ret_score:.2f}) -> fund {new_sym} "
+                            f"(score={buy_score:.2f}, gap={gap:+.2f})"
+                        ),
+                        indicators={
+                            "opportunity_cost_swap": True,
+                            "swap_tier": "cash_parking" if tier == 0 else "stagnant_weak",
+                            "swap_for_symbol": new_sym,
+                            "swap_for_strategy": buy_intent.strategy_id,
+                            "swap_for_score": round(buy_score, 4),
+                            "retention_score": round(ret_score, 4),
+                            "score_gap": round(gap, 4),
+                            "unrealized_pnl_pct": round(pnl_pct, 2),
+                            "holding_days": hold_days,
+                            "above_sma20": above_sma20,
+                            "swap_block_reason": block_reason,
+                            "is_partial_swap": sell_qty < sellable,
+                        },
+                        feeds_used=["portfolio_coordinator", "market_data"],
+                    )
+                    report.accepted_sells.append(swap_sell)
+                    sold_symbols.add(cand_sym)
+                    freed_usd += sell_notional
+                    swap_turnover_usd += sell_notional
+                    swaps_done += 1
+                    report.opportunity_swaps.append(
+                        {
+                            "sell_symbol": cand_sym,
+                            "sell_qty": sell_qty,
+                            "sell_notional_usd": round(sell_notional, 2),
+                            "is_partial": sell_qty < sellable,
+                            "sell_pnl_pct": round(pnl_pct, 2),
+                            "retention_score": round(ret_score, 4),
+                            "buy_symbol": new_sym,
+                            "buy_strategy_id": buy_intent.strategy_id,
+                            "buy_score": round(buy_score, 4),
+                            "score_gap": round(gap, 4),
+                            "block_reason": block_reason,
+                        }
+                    )
 
         report.risk_bucket_used_usd = {k: round(v, 4) for k, v in bucket_used.items()}
         return report.accepted_sells + report.accepted_buys, report
